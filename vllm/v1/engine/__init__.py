@@ -323,6 +323,11 @@ class EngineCoreOutput(
     # for array_like compatibility.
     watermarking: bool | None = None
 
+    # Folded probe rows ([N, P] float32, or [1, P] when reduced) since the
+    # request's previous output (--probe-manifest).
+    probe_scores: np.ndarray | None = None
+    prompt_probe_scores: np.ndarray | None = None
+
     @property
     def finished(self) -> bool:
         return self.finish_reason is not None

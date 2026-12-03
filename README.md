@@ -1,4 +1,10 @@
 <!-- markdownlint-disable MD001 MD041 -->
+
+> [!NOTE]
+> **This is Goodfire's fork of [vLLM](https://github.com/vllm-project/vllm)**, based on upstream commit [`f2f9edcac3`](https://github.com/vllm-project/vllm/commit/f2f9edcac30d128bc090a3c032e4ba125716a641).
+> Goodfire added real-time probe monitoring. The server scores probes on model activations during serving and returns scores and monitor events on `/v1/chat/completions` through the Model Monitoring Protocol (MMP), using [goodfire-inference](https://github.com/goodfire-ai/goodfire-inference).
+> Goodfire changed some upstream files to add this. Setup is in [Probe Monitoring](docs/features/probe_monitoring.md).
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/vllm-project/vllm/main/docs/assets/logos/vllm-logo-text-dark.png">

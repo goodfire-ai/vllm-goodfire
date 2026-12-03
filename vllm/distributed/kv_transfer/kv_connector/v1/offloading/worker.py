@@ -18,6 +18,12 @@ from vllm.distributed.kv_transfer.kv_connector.v1.offloading.config import (
     get_offloading_group_ids,
 )
 from vllm.logger import init_logger
+from vllm.probes.offload import (
+    is_probe_offload_driver_rank,
+    offloaded_probe_rows,
+    probe_block_view,
+    probe_ckpt_block_view,
+)
 from vllm.v1.kv_cache_interface import (
     AttentionSpec,
     KVCacheConfig,
@@ -67,6 +73,83 @@ class OffloadingConnectorWorker:
         self._connector_worker_meta = OffloadingWorkerMetadata()
         # Under async_init, report readiness once.
         self._report_ready = self.spec.async_init
+        # Driver-rank probe output scores and fold checkpoints (--probe-manifest).
+        self._probe_rows: torch.Tensor | None = None
+        self._probe_ckpts: torch.Tensor | None = None
+
+    def set_probe_rows(
+        self,
+        packed_rows: torch.Tensor,
+        packed_ckpts: torch.Tensor | None = None,
+    ) -> None:
+        self._probe_rows = packed_rows
+        self._probe_ckpts = packed_ckpts
+
+    def _with_probe_rows(
+        self, kv_caches: CanonicalKVCaches, selected_group_ids: tuple[int, ...]
+    ) -> CanonicalKVCaches:
+        """Attach driver-rank probe output scores and fold checkpoints as block
+        tensors on their respective KV groups; non-driver ranks omit them."""
+        layout = offloaded_probe_rows(self.spec.config)
+        if layout is None:
+            assert self._probe_rows is None and self._probe_ckpts is None, (
+                "probe rows without a probe layout"
+            )
+            return kv_caches
+        if not is_probe_offload_driver_rank(self.spec.config.parallel):
+            # Non-driver ranks (tp_rank != 0 or non-last PP stages) keep zero
+            # probe state; under replicated_layout non-zero TP ranks still read
+            # the leading KV tensors written by rank 0.
+            return kv_caches
+        if not self._is_store_writer:
+            raise RuntimeError(
+                "Driver rank holding probe rows is not the offloading store "
+                "writer; probe rows cannot be offloaded."
+            )
+        if self._probe_rows is None:
+            raise RuntimeError(
+                "KV offloading was sized for probe rows but the driver model runner "
+                "registered none"
+            )
+        view = probe_block_view(self._probe_rows, layout)
+        assert view.shape[0] == self.kv_cache_config.num_blocks, (
+            view.shape,
+            self.kv_cache_config.num_blocks,
+        )
+        kv_caches.tensors.append(
+            CanonicalKVCacheTensor(tensor=view, page_size_bytes=layout.page_bytes)
+        )
+        group_idx = selected_group_ids.index(layout.group_id)
+        kv_caches.group_data_refs[group_idx].append(
+            CanonicalKVCacheRef(
+                tensor_idx=len(kv_caches.tensors) - 1,
+                page_size_bytes=layout.page_bytes,
+            )
+        )
+        if layout.ckpt_group_id is not None and layout.ckpt_row_bytes > 0:
+            if self._probe_ckpts is None:
+                raise RuntimeError(
+                    "KV offloading was sized for probe checkpoints but the driver "
+                    "model runner registered none"
+                )
+            ckpt_view = probe_ckpt_block_view(self._probe_ckpts, layout)
+            assert ckpt_view.shape[0] == self.kv_cache_config.num_blocks, (
+                ckpt_view.shape,
+                self.kv_cache_config.num_blocks,
+            )
+            kv_caches.tensors.append(
+                CanonicalKVCacheTensor(
+                    tensor=ckpt_view, page_size_bytes=layout.ckpt_row_bytes
+                )
+            )
+            ckpt_group_idx = selected_group_ids.index(layout.ckpt_group_id)
+            kv_caches.group_data_refs[ckpt_group_idx].append(
+                CanonicalKVCacheRef(
+                    tensor_idx=len(kv_caches.tensors) - 1,
+                    page_size_bytes=layout.ckpt_row_bytes,
+                )
+            )
+        return kv_caches
 
     def _init_worker(self, kv_caches: CanonicalKVCaches) -> None:
         self._kv_caches = kv_caches
@@ -162,12 +245,12 @@ class OffloadingConnectorWorker:
                 (block_stride, 1),
                 storage_offset=0,
             )
-            self._init_worker(
-                CanonicalKVCaches(
-                    [CanonicalKVCacheTensor(packed_tensor, block_stride)],
-                    [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
-                )
+            # Probe rows go beside the packed region, as a second block tensor.
+            packed = CanonicalKVCaches(
+                [CanonicalKVCacheTensor(packed_tensor, block_stride)],
+                [[CanonicalKVCacheRef(0, block_stride)] for _ in selected_groups],
             )
+            self._init_worker(self._with_probe_rows(packed, selected_group_ids))
             return
 
         block_tensors: list[CanonicalKVCacheTensor] = []
@@ -223,7 +306,9 @@ class OffloadingConnectorWorker:
             group_data_refs=group_data_refs,
         )
 
-        self._init_worker(canonical_kv_caches)
+        self._init_worker(
+            self._with_probe_rows(canonical_kv_caches, selected_group_ids)
+        )
 
     def handle_preemptions(self, kv_connector_metadata: OffloadingConnectorMetadata):
         assert self.worker is not None

@@ -123,6 +123,7 @@ from vllm.model_executor.models.utils import (
 )
 from vllm.model_executor.utils import set_weight_attrs
 from vllm.multimodal import MULTIMODAL_REGISTRY
+from vllm.probes.tap import layer_output_tap, mixer_input_tap
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.platforms import current_platform
 from vllm.sequence import IntermediateTensors
@@ -301,6 +302,21 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
 
         self.layer_type = layer_type
         self.layer_idx = extract_layer_index(prefix)
+        # Probe taps: the mixer's input, and the previous layer's output, which
+        # the input norm completes on every TP rank.
+        mixer = "linear_attn" if layer_type == "linear_attention" else "self_attn"
+        self.mixer_input_tap = mixer_input_tap(
+            prefix=f"{prefix}.{mixer}", hidden_size=config.hidden_size
+        )
+        self.prev_output_tap = (
+            layer_output_tap(
+                layers_prefix=prefix.rsplit(".", 1)[0],
+                layer=self.layer_idx - 1,
+                hidden_size=config.hidden_size,
+            )
+            if self.layer_idx > 0
+            else None
+        )
         is_moe_layer = config.model_type == "qwen3_5_moe_text"
         self.use_attn_reduce_scatter_for_moe = (
             parallel_config.use_sequence_parallel_moe and is_moe_layer
@@ -422,6 +438,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
         **kwargs: object,
     ):
         if self.use_attn_reduce_scatter_for_moe:
+            assert not self.mixer_input_tap.active and not (
+                self.prev_output_tap is not None and self.prev_output_tap.active
+            ), "probe taps are not placed on the sequence-parallel MoE path"
             return super().forward(hidden_states, residual, positions, **kwargs)
 
         # Each norm absorbs the preceding row-parallel linear's deferred
@@ -436,6 +455,9 @@ class Qwen3_5DecoderLayer(Qwen3NextDecoderLayer):
             in_proj,
             write_y=is_gdn,
         )
+        if self.prev_output_tap is not None:
+            self.prev_output_tap.capture(residual)
+        self.mixer_input_tap.capture(hidden_states)
         if is_gdn:
             hidden_states = self.linear_attn.forward_cuda(
                 hidden_states, qkvz_input=in_proj_input
@@ -544,8 +566,15 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
 
         if get_pp_group().is_last_rank:
             self.norm = Qwen3_5RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
+            # Probe tap on the last layer's output, which the final norm completes.
+            self.last_output_tap = layer_output_tap(
+                layers_prefix=f"{prefix}.layers",
+                layer=config.num_hidden_layers - 1,
+                hidden_size=config.hidden_size,
+            )
         else:
             self.norm = PPMissingLayer()
+            self.last_output_tap = None
 
         self.aux_hidden_state_layers: tuple[int, ...] = ()
 
@@ -630,11 +659,13 @@ class Qwen3_5Model(nn.Module, EagleModelMixin):
         if self.mlp_output_is_partial:
             # The last layer's MLP/MoE output is an un-reduced TP partial;
             # fuse its all-reduce into the final norm.
-            hidden_states, _ = fused_allreduce_gemma_rms_norm(
+            hidden_states, residual = fused_allreduce_gemma_rms_norm(
                 hidden_states, residual, self.norm
             )
         else:
-            hidden_states, _ = self.norm(hidden_states, residual)
+            hidden_states, residual = self.norm(hidden_states, residual)
+        if self.last_output_tap is not None:
+            self.last_output_tap.capture(residual)
         if self.use_sequence_parallel:
             if aux_hidden_states:
                 hidden_size = hidden_states.shape[-1]

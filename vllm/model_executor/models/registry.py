@@ -703,6 +703,8 @@ _SPECULATIVE_DECODING_MODELS = {
         "RicursiveDFlash2ForCausalLM",
     ),
     "DSpineDraftModel": ("qwen3_dspine", "DSpineQwen3ForCausalLM"),
+    # DFlash2 drafts with dflash_config.attention_mode = "mla" (Kimi-K3.1).
+    "DFlash2MLADraftModel": ("qwen3_dflash2_mla", "DFlash2MLAForCausalLM"),
     # Muse Glimmer's DFlash draft head, reusing the generic qwen3_dflash
     # implementation. EAGLEConfig rewrites a dflash draft's architecture to
     # DFlash{arch} unless it already starts or ends with "DFlash" (see

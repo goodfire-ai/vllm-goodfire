@@ -443,6 +443,17 @@ class SamplingParams(
     '\\emoji \\emoji \\emoji ...'). This feature can detect such behavior
     and terminate early, saving time and tokens."""
 
+    return_probe_scores: bool = False
+    """Return the folded probe scores of every output token
+    (`CompletionOutput.probe_scores`); needs a server with --probe-manifest.
+    Output token k's row arrives with the output after it."""
+    return_prompt_probe_scores: bool = True
+    """With return_probe_scores, also return the prompt's probe scores
+    (`RequestOutput.prompt_probe_scores`), cached prefix included."""
+    reduce_prompt_probe_scores: bool = False
+    """With return_prompt_probe_scores, reduce prompt rows on GPU to a single
+    `[1, P]` masked-max row per chunk instead of transferring full prompt rows."""
+
     # Debugging / RL-specific parameters. Not intended for production serving.
     routed_experts_prompt_start: int = 0
     """When enable_return_routed_experts is active, skip the first

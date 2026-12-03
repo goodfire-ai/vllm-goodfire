@@ -91,12 +91,17 @@ class ChatMessage(OpenAIBaseModel):
 
     # vLLM-specific fields that are not in OpenAI spec
     reasoning: str | None = None
+    # mmp: a non-streaming completion is one segment, so its monitoring object is
+    # on the message. None when the request was not monitored.
+    monitoring: dict[str, Any] | None = None
 
     @model_serializer(mode="wrap")
     def _serialize(self, handler):
         data = handler(self)
         if len(data.get("tool_calls", [])) == 0:
             data.pop("tool_calls", None)
+        if data.get("monitoring", 0) is None:
+            data.pop("monitoring", None)
         return data
 
 
@@ -463,6 +468,21 @@ class ChatCompletionRequest(OpenAIBaseModel):
         default=0,
         ge=0,
         description="Skip the first N prompt tokens from returned routed-expert data.",
+    )
+    requested_monitors: list[str] | None = Field(
+        default=None,
+        description=(
+            "mmp monitors to run on this request, by deployed name. Omit to run "
+            "only always-on monitors; pass a list (possibly empty) to opt into "
+            "monitoring data on every streamed chunk."
+        ),
+    )
+    return_probe_scores: bool = Field(
+        default=False,
+        description=(
+            "With monitoring, also return the prompt's probe scores: the first "
+            "chunk's scores then start at position 0, not at the first output."
+        ),
     )
     return_token_offsets: bool | None = Field(
         default=False,

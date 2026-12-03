@@ -4,6 +4,7 @@
 
 from typing import TYPE_CHECKING
 
+from vllm.probes.offload import probe_row_layout
 from vllm.utils.math_utils import cdiv, round_up
 from vllm.v1.core.kv_cache_planning import kv_cache_groups_tp_replicas
 from vllm.v1.core.kv_cache_utils import (
@@ -178,6 +179,27 @@ def build_offloading_config(
             parallel_config.tensor_parallel_size,
             parallel_config.decode_context_parallel_size,
         )
+
+    # Probe output scores and fold checkpoints ride as block tensors on the driver rank.
+    probe_rows = probe_row_layout(vllm_config, kv_cache_config)
+    if probe_rows is not None:
+        selected_dict = dict(selected_groups)
+        if probe_rows.group_id not in selected_dict:
+            raise ValueError(
+                "--probe-manifest: KV offloading does not offload the probe "
+                f"rows' KV cache group {probe_rows.group_id}"
+            )
+        if (
+            probe_rows.ckpt_group_id is not None
+            and probe_rows.ckpt_group_id not in selected_dict
+        ):
+            raise ValueError(
+                "--probe-manifest: KV offloading does not offload the probe "
+                f"checkpoints' KV cache group {probe_rows.ckpt_group_id}"
+            )
+        if worker_kv_bytes_per_block > 0:
+            worker_kv_bytes_per_block += probe_rows.total_page_bytes
+
     replicated_layout = (
         vllm_config.model_config.use_mla
         and parallel_config.tensor_parallel_size > 1
@@ -297,4 +319,5 @@ def build_offloading_config(
         replicated_layout=replicated_layout,
         canonical_layout=canonical_layout,
         kv_cache_layout=vllm_config.cache_config.kv_cache_layout,
+        probe_rows=probe_rows,
     )

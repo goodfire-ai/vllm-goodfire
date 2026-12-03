@@ -591,6 +591,55 @@ def extend_kv_cache(
             runner.replayssm_block_copy_tensors = get_replayssm_block_copy_tensors(
                 forward_context
             )
+    if runner.probe_pack is not None:
+        from vllm.config.compilation import CUDAGraphMode
+        from vllm.probes.offload import attach_probe_rows
+        from vllm.probes.worker import make_probe_runtime
+
+        if (
+            runner.probe_runtime is None
+            or runner.probe_runtime.num_blocks != runner.kv_cache_config.num_blocks
+        ):
+            runner.probe_runtime = None
+            runner.probe_runtime = make_probe_runtime(
+                runner.probe_pack,
+                runner.kv_cache_config,
+                runner.max_num_reqs,
+                runner.device,
+                draft_layer_names=(
+                    runner.speculator.draft_attn_layer_names
+                    if runner.speculator is not None
+                    else ()
+                ),
+                use_cuda_graph=(
+                    not runner.model_config.enforce_eager
+                    and runner.compilation_config.cudagraph_mode != CUDAGraphMode.NONE
+                ),
+            )
+            verify_strides = (
+                tuple(
+                    sorted(
+                        q
+                        for q in runner.vllm_config.get_decode_cudagraph_query_lens(
+                            runner.decode_query_len
+                        )
+                        if q > 1
+                    )
+                )
+                if runner.vllm_config.speculative_config is not None
+                else ()
+            )
+            runner.probe_runtime.capture_graphs(
+                max_decode_batch=runner.max_num_reqs,
+                verify_strides=verify_strides,
+                ckpt_block_table=runner.block_tables.block_tables[
+                    runner.probe_runtime.ckpt_group_id
+                ].gpu,
+            )
+        attach_probe_rows(
+            runner.probe_runtime.slot_scores.packed_rows,
+            runner.probe_runtime.ckpt_offload_tensor,
+        )
     runner.kv_connector = get_kv_connector(
         runner.vllm_config, runner.kv_caches_by_layer
     )

@@ -13,6 +13,8 @@ import torch
 
 from vllm.multimodal.inputs import MultiModalFeatureSpec
 from vllm.pooling_params import PoolingParams
+from vllm.probes.pd import get_decode_probe_handoff
+from vllm.probes.rows import RequestProbeRows
 from vllm.sampling_params import SamplingParams
 from vllm.utils import length_from_prompt_token_ids_or_embeds
 from vllm.utils.gc_utils import gc_untrack
@@ -58,6 +60,7 @@ class StreamingUpdate:
             arrival_time=request.arrival_time,
             sampling_params=request.sampling_params,
         )
+
 
 
 class Request:
@@ -226,6 +229,42 @@ class Request:
         # The number of NaNs in logits. A value greater than 0
         # indicates that the output is corrupted
         self.num_nans_in_logits = 0
+
+        # PD disaggregation probe handoff (consumed on initial Decode admission)
+        # and exported state (populated on Prefill completion).
+        self.pd_probe_handoff: dict[str, Any] | None = get_decode_probe_handoff(
+            self.kv_transfer_params
+        )
+        raw_plen = (
+            self.pd_probe_handoff.get("prefix_len")
+            if self.pd_probe_handoff is not None
+            else None
+        )
+        self.pd_probe_prefix_len: int | None = (
+            raw_plen
+            if isinstance(raw_plen, int) and not isinstance(raw_plen, bool)
+            else None
+        )
+        self._exported_probe_handoff: dict[str, Any] | None = None
+
+        # Folded probe rows, when the request returns probe scores.
+        self.probe_rows: RequestProbeRows | None = None
+        if sampling_params is not None and sampling_params.return_probe_scores:
+            prompt_offset = (
+                int(self.pd_probe_handoff.get("prompt_tokens", 0))
+                if (
+                    self.pd_probe_handoff is not None
+                    and sampling_params.return_prompt_probe_scores
+                    and self.get_prefix_cache_hit_limit() is None
+                )
+                else 0
+            )
+            self.probe_rows = RequestProbeRows(
+                prompt_len=self.num_prompt_tokens,
+                return_prompt_rows=sampling_params.return_prompt_probe_scores,
+                prompt_offset=prompt_offset,
+                reduce_prompt_rows=sampling_params.reduce_prompt_probe_scores,
+            )
 
         # The number of times this request has been preempted by the scheduler.
         self.num_preemptions = 0

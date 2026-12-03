@@ -53,6 +53,10 @@ class NewRequestData:
     prompt_is_token_ids: list[bool] | None = None
     # DeepSeek-V4.1 only: SWA bounded replay; see Request.replay_start.
     replay_start: int = 0
+    # PD probe monitoring: target prefix_len to export on Prefill, or incoming
+    # goodfire_probe handoff dict to restore on Decode.
+    probe_pd_export: int | None = None
+    probe_pd_handoff: dict | None = None
 
     @classmethod
     def from_request(
@@ -61,6 +65,8 @@ class NewRequestData:
         block_ids: tuple[list[int], ...],
         prefill_token_ids: list[int],
         uses_mrope: bool = False,
+        probe_pd_export: int | None = None,
+        probe_pd_handoff: dict | None = None,
     ) -> "NewRequestData":
         return cls(
             req_id=request.request_id,
@@ -79,6 +85,8 @@ class NewRequestData:
             prompt_is_token_ids=request.prompt_is_token_ids,
             prefill_token_ids=prefill_token_ids,
             replay_start=request.replay_start,
+            probe_pd_export=probe_pd_export,
+            probe_pd_handoff=probe_pd_handoff,
         )
 
     def __setstate__(self, state: dict) -> None:

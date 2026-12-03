@@ -814,6 +814,14 @@ class SpeculativeConfig:
             # Qwen3 DSpark drafts reuse the DeepSeek-V4 DSpark architecture name.
             hf_config.update({"architectures": ["Qwen3DSparkModel"]})
             return hf_config
+        if (
+            initial_architecture == "DFlash2DraftModel"
+            and (getattr(hf_config, "dflash_config", None) or {}).get("attention_mode")
+            == "mla"
+        ):
+            # DFlash2 layers with DeepSeek-V2 MLA attention (Kimi-K3.1's draft).
+            hf_config.update({"architectures": ["DFlash2MLADraftModel"]})
+            return hf_config
         if initial_architecture == "DFlash2DraftModel" and getattr(
             hf_config, "no_rope_layers", None
         ):

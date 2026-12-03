@@ -4,6 +4,7 @@
 
 from collections import deque
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 import numpy as np
 import torch
@@ -15,7 +16,11 @@ from vllm.sequence import IntermediateTensors
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.worker.gpu.input_batch import InputBatch
 
+if TYPE_CHECKING:
+    from vllm.probes.loader import ProbePack, ProbeRelayStage
+
 PP_POSITIONS_KEY = "pp_positions"
+PP_PROBE_INTERMEDIATES_KEY = "pp_probe_intermediates"
 
 
 @dataclass(slots=True)
@@ -105,6 +110,8 @@ class PPHandler:
         # Whether positions depend on encoder outputs, which only the first
         # stage has, so later stages use the first stage's positions.
         self.relay_positions = False
+        # Probe tap projection relay for TP rank 0 (--probe-manifest).
+        self.probe_relay: ProbeRelayStage | None = None
 
     def on_req_idx_freed(self, req_idx: int) -> None:
         self.req_idx_gen_np[req_idx] += 1
@@ -185,6 +192,54 @@ class PPHandler:
             return
         received = intermediate_tensors[PP_POSITIONS_KEY][:num_tokens]
         positions[..., :num_tokens].copy_(received.movedim(0, -1))
+
+    def configure_probe_relay(
+        self, probe_relay: "ProbeRelayStage | None"
+    ) -> None:
+        self.probe_relay = probe_relay
+
+    def add_probe_buffer(
+        self,
+        intermediate_tensors: IntermediateTensors,
+        max_num_tokens: int,
+        probe_pack: "ProbePack | None" = None,
+    ) -> None:
+        """Add the persistent probe projection buffer to intermediate tensors
+        on receiving PP stages (TP rank 0 only), and bind it to `probe_pack`
+        on the last PP stage."""
+        if self.probe_relay is None or self.probe_relay.upstream_width == 0:
+            return
+        buf = torch.zeros(
+            (max_num_tokens, self.probe_relay.upstream_width),
+            dtype=torch.float32,
+            device=self.device,
+        )
+        intermediate_tensors[PP_PROBE_INTERMEDIATES_KEY] = buf
+        if probe_pack is not None:
+            probe_pack.bind_upstream_buffer(buf)
+
+    def relay_probe_intermediates(
+        self,
+        intermediate_tensors: IntermediateTensors | None,
+        output_intermediate_tensors: IntermediateTensors,
+        num_tokens: int,
+    ) -> IntermediateTensors:
+        """Attach upstream + local probe tap projections to the tensors sent
+        to the next PP stage (TP rank 0 only)."""
+        if self.probe_relay is None or self.probe_relay.outbound_width == 0:
+            return output_intermediate_tensors
+        upstream = (
+            intermediate_tensors[PP_PROBE_INTERMEDIATES_KEY]
+            if self.probe_relay.upstream_width > 0
+            else None
+        )
+        packed = self.probe_relay.pack_outbound(upstream, num_tokens)
+        if packed is None:
+            return output_intermediate_tensors
+        return IntermediateTensors(
+            output_intermediate_tensors.tensors
+            | {PP_PROBE_INTERMEDIATES_KEY: packed}
+        )
 
     def add_upstream_aux_hidden_states(
         self,

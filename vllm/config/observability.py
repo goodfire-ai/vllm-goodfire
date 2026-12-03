@@ -112,6 +112,18 @@ class ObservabilityConfig:
     """Log every monitored JIT compile with runtime details. This can emit many
     logs and add overhead, so it is intended for debugging."""
 
+    probe_manifest: str | None = None
+    """Local TOML probe manifest (probes.toml), local pack directory, or
+    Hugging Face repo spec (e.g. Goodfire/Kimi-K3.1-monitors): score these
+    probes on every forwarded token at taps the model places, fold them with
+    goodfire-inference, and keep each token's scalar folded output scores with
+    its KV."""
+
+    mmp_config: str | None = None
+    """Local Model Monitoring Protocol (MMP) TOML file (mmp.toml), local pack
+    directory, or Hugging Face repo spec defining the monitors chat completions
+    run and the monitor_id and version of each probe they read."""
+
     @cached_property
     def collect_model_forward_time(self) -> bool:
         """Whether to collect model forward time for the request."""

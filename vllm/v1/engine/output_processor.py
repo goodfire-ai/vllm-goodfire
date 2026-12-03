@@ -21,6 +21,7 @@ from vllm.outputs import (
     SamplingMask,
     WeightVersionSpan,
 )
+from vllm.probes.rows import ProbeRowsState
 from vllm.sampling_params import RequestOutputKind
 from vllm.tokenizers import TokenizerLike
 from vllm.tracing import (
@@ -242,6 +243,9 @@ class RequestState:
 
         # Routed experts accumulation (prompt + sample chunks)
         self.routed_experts_chunks: list[np.ndarray] = []
+        # Probe rows accumulated across outputs (return_probe_scores), and how
+        # many of each a DELTA output already sent.
+        self.probe_rows = ProbeRowsState()
         self.sampling_mask_chunks: list[SamplingMaskLists] = []
         # (weight version, first output-token index) for each span.
         self.weight_version_starts: list[tuple[str, int]] = []
@@ -351,6 +355,11 @@ class RequestState:
             stream_input=request.resumable,
             remote_prefill_cached_tokens=remote_prefill_cached_tokens,
         )
+        if sampling_params is not None and sampling_params.return_probe_scores:
+            state.probe_rows.enable(
+                sampling_params.return_prompt_probe_scores,
+                reduce_prompt=sampling_params.reduce_prompt_probe_scores,
+            )
         if state.stats is not None and sampling_params is not None:
             state.stats.is_watermarked = bool(sampling_params.watermarking)
             state.stats.is_watermark_skipped = sampling_params._watermarking_skipped
@@ -463,6 +472,9 @@ class RequestState:
 
         return RequestOutput(
             request_id=external_req_id,  # request_id is what was provided externally
+            prompt_probe_scores=self.probe_rows.take_prompt(
+                delta=self.output_kind == RequestOutputKind.DELTA
+            ),
             lora_request=self.lora_request,
             prompt=self.prompt,
             prompt_token_ids=prompt_token_ids,
@@ -531,6 +543,11 @@ class RequestState:
             stop_reason=stop_reason if finished else None,
             spec_decode_metrics=self.spec_decode_metrics if finished else None,
             weight_versions=self._weight_version_spans() if finished else None,
+            probe_scores=self.probe_rows.take_output(
+                delta=delta,
+                num_output_tokens=self.detokenizer.num_output_tokens(),
+                finished=finished,
+            ),
         )
 
     def track_weight_version(self, weight_version: str) -> None:
@@ -791,6 +808,10 @@ class OutputProcessor:
                 req_state.routed_experts_chunks.append(
                     engine_core_output.routed_experts
                 )
+            req_state.probe_rows.add(
+                engine_core_output.probe_scores,
+                engine_core_output.prompt_probe_scores,
+            )
 
             if req_state.is_prefilling:
                 if engine_core_output.prefill_stats is not None:

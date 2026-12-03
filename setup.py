@@ -1764,6 +1764,10 @@ setup(
         ],
         # extra quantization plugin
         "extra-quant": ["vllm-gguf-plugin>=0.0.2"],
+        # Optional deps for probe monitoring (--probe-manifest, --mmp-config)
+        "probes": [
+            "goodfire-inference @ git+https://github.com/goodfire-ai/goodfire-inference.git@7d9140a1ffc787af5e59f303437c4ea2d612d9bd"
+        ],
     },
     cmdclass=cmdclass,
     package_data=package_data,

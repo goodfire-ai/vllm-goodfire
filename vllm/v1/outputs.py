@@ -5,7 +5,7 @@ from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from copy import copy
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, NamedTuple, TypeAlias
+from typing import TYPE_CHECKING, Any, NamedTuple, TypeAlias
 
 import numpy as np
 import torch
@@ -325,6 +325,13 @@ class ModelRunnerOutput:
 
     # Iterations whose GPU timing has completed; see IterationTimer.
     iteration_records: list[SchedulerIterationDetails] = field(default_factory=list)
+    # req_id -> [(first position, [N, P] float32 ndarray)] (or 3-tuple with
+    # covered span_len when GPU-reduced to [1, P]), gathered prompt scores first.
+    probe_rows: (
+        dict[str, list[tuple[int, np.ndarray] | tuple[int, np.ndarray, int]]] | None
+    ) = None
+    # PD prefill probe handoffs: req_id -> goodfire_probe dict.
+    probe_pd_handoffs: dict[str, dict[str, Any]] | None = None
 
     @staticmethod
     def with_kv_conn_output_only(

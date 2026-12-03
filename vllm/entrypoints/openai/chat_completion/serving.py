@@ -7,7 +7,7 @@ import time
 from collections.abc import AsyncGenerator, AsyncIterator
 from collections.abc import Sequence as GenericSequence
 from http import HTTPStatus
-from typing import Any, Final, cast
+from typing import Any, Final, NamedTuple, cast
 
 from fastapi import Request
 
@@ -64,6 +64,20 @@ from vllm.logprobs import Logprob
 from vllm.outputs import RequestOutput
 from vllm.parser import ParserManager
 from vllm.parser.abstract_parser import Parser
+from vllm.probes.mmp import (
+    can_reduce_prompt_max,
+    load_mmp_config,
+    load_probe_names,
+    select_monitors,
+    unscored_tail,
+)
+from vllm.probes.pd import (
+    PDStreamMonitor,
+    is_remote_decode_request,
+    needs_pd_prompt_scores,
+    pd_non_stream_monitoring,
+    sanitize_kv_transfer_params,
+)
 from vllm.renderers.chat_utils import (
     ChatTemplateContentFormatOption,
     ConversationMessage,
@@ -122,6 +136,13 @@ def _make_completion_tokens_details(
     reasoning_tokens: int,
 ) -> CompletionTokenUsageInfo:
     return CompletionTokenUsageInfo(reasoning_tokens=reasoning_tokens)
+
+
+class MonitoredChunk(NamedTuple):
+    """A stream chunk and its choice's mmp `delta.monitoring`."""
+
+    chunk: Any
+    monitoring: dict[str, Any]
 
 
 class OpenAIServingChat(GenerateBaseServing):
@@ -197,6 +218,25 @@ class OpenAIServingChat(GenerateBaseServing):
         # Please use the Responses API instead.
         self.supports_code_interpreter = False
         self.python_tool = None
+        # mmp (--mmp-config): the loaded config (None: plain chat completions),
+        # deployed monitors, and reported probes.
+        self.mmp_config = None
+        self.mmp_monitors = None
+        self.mmp_probes: tuple = ()
+        self.probe_names: tuple[str, ...] = ()
+        obs = engine_client.vllm_config.observability_config
+        mmp_config = obs.mmp_config
+        if mmp_config is not None:
+            mmp = load_mmp_config(mmp_config)
+            self.mmp_config = mmp
+            self.mmp_monitors = mmp.monitors
+            self.mmp_probes = mmp.probes
+            manifest = getattr(obs, "probe_manifest", None)
+            self.probe_names = (
+                load_probe_names(manifest)
+                if isinstance(manifest, str) and manifest
+                else tuple(p.name for p in mmp.probes)
+            )
 
     def _effective_chat_template_kwargs(
         self, request: ChatCompletionRequest
@@ -325,6 +365,14 @@ class OpenAIServingChat(GenerateBaseServing):
         parser: Parser | None = None
         if self.parser_cls is not None:
             parser = self._make_parser(request, tokenizer, chat_template_kwargs)
+        try:
+            monitors = select_monitors(self.mmp_monitors, request)
+        except ValueError as e:
+            return self.create_error_response(str(e))
+        if monitors is not None and request.use_beam_search:
+            return self.create_error_response(
+                "monitored requests cannot use beam search"
+            )
         result = await self.render_chat_request(request)
         if isinstance(result, ErrorResponse):
             return result
@@ -381,6 +429,23 @@ class OpenAIServingChat(GenerateBaseServing):
                     max_tokens,
                     self.default_sampling_params,
                 )
+                if monitors is not None:
+                    # a monitored request needs the output's probe rows, and the
+                    # prompt's when a monitor scores it or the client asks.
+                    sampling_params.return_probe_scores = True
+                    sampling_params.return_prompt_probe_scores = needs_pd_prompt_scores(
+                        monitors,
+                        request.kv_transfer_params,
+                        prompt_len=self._extract_prompt_len(engine_input),
+                        return_probe_scores=bool(request.return_probe_scores),
+                    )
+                    sampling_params.reduce_prompt_probe_scores = (
+                        sampling_params.return_prompt_probe_scores
+                        and can_reduce_prompt_max(
+                            monitors,
+                            return_probe_scores=bool(request.return_probe_scores),
+                        )
+                    )
 
             self._log_inputs(
                 sub_request_id,
@@ -438,6 +503,7 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                monitors=monitors,
             )
 
         return await self.chat_completion_full_generator(
@@ -450,7 +516,152 @@ class OpenAIServingChat(GenerateBaseServing):
             request_metadata,
             parser=parser,
             mm_token_counts=mm_token_counts,
+            monitors=monitors,
         )
+
+    def _monitored_output_chunks(
+        self,
+        *,
+        request: ChatCompletionRequest,
+        res: RequestOutput,
+        output: Any,
+        processor: Any,
+        monitoring: dict[str, Any],
+        tokenizer: TokenizerLike,
+        request_id: str,
+        created_time: int,
+        model_name: str,
+        num_prompt_tokens: int,
+        include_continuous_usage: bool,
+    ) -> list[MonitoredChunk]:
+        """One engine output of a monitored choice as mmp segments: its tokens but
+        the last with the output's monitoring, the last (no probe row yet) with
+        an empty one; a finish is a segment of its own."""
+        token_ids = as_list(output.token_ids)
+        text = output.text
+        finish = output.finish_reason
+        logprobs = None
+        if request.logprobs:
+            assert output.logprobs is not None, "Did not output logprobs"
+            logprobs = self._create_chat_logprobs(
+                token_ids=output.token_ids,
+                top_logprobs=output.logprobs,
+                tokenizer=tokenizer,
+                num_output_top_logprobs=request.top_logprobs,
+                logprob_token_ids=request.logprob_token_ids,
+                return_as_token_id=request.return_tokens_as_token_ids,
+            )
+        parts = [(text, token_ids, logprobs, monitoring)]
+        if finish is None and tokenizer is not None:
+            skip = request.skip_special_tokens
+            cut = unscored_tail(
+                text,
+                token_ids,
+                tokenizer,
+                skip_special_tokens=True if skip is None else skip,
+                spaces_between_special_tokens=request.spaces_between_special_tokens,
+            )
+            if cut:
+                # logprobs name their tokens: they go with the last one
+                parts = [
+                    (text[:-cut], token_ids[:-1], None, monitoring),
+                    (text[-cut:], token_ids[-1:], logprobs, {}),
+                ]
+        chunks: list[MonitoredChunk] = []
+
+        def make(delta: DeltaMessage, part_logprobs, part_ids, **fields):
+            choice = ChatCompletionResponseStreamChoice(
+                index=output.index,
+                delta=delta,
+                logprobs=part_logprobs,
+                # hidden metadata (include_reasoning=false) hides ids, as unmonitored
+                token_ids=(
+                    part_ids
+                    if request.return_token_ids and not processor.hide_metadata
+                    else None
+                ),
+                **fields,
+            )
+            chunk = ChatCompletionStreamResponse(
+                id=request_id,
+                object="chat.completion.chunk",
+                created=created_time,
+                choices=[choice],
+                model=model_name,
+                **(
+                    {
+                        "kv_transfer_params": sanitize_kv_transfer_params(
+                            res.kv_transfer_params,
+                            keep_probe_handoff=is_remote_decode_request(
+                                request.kv_transfer_params
+                            ),
+                        )
+                    }
+                    if fields.get("finish_reason") is not None
+                    else {}
+                ),
+            )
+            if include_continuous_usage:
+                n = processor.num_output_tokens
+                chunk.usage = UsageInfo(
+                    prompt_tokens=num_prompt_tokens,
+                    completion_tokens=n,
+                    total_tokens=num_prompt_tokens + n,
+                )
+            return chunk
+
+        finish_reason = None
+        for k, (part_text, part_ids, part_logprobs, part_monitoring) in enumerate(
+            parts
+        ):
+            last = k == len(parts) - 1
+            delta_message, step_finish = processor.step(
+                part_text,
+                part_ids,
+                finish if last else None,
+                res.prompt_token_ids,
+            )
+            if last:
+                finish_reason = step_finish
+            if processor.hide_metadata:
+                part_logprobs = None
+            if delta_message is None:
+                delta_message = DeltaMessage()
+            has_delta = bool(
+                delta_message.content
+                or delta_message.reasoning
+                or delta_message.tool_calls
+                or delta_message.role
+            )
+            # as the unmonitored stream: return_token_ids sends every token's id, even
+            # one whose text the processor still holds
+            sends_ids = bool(part_ids) and bool(request.return_token_ids)
+            if processor.hide_metadata:
+                sends_ids = False
+            if not (
+                has_delta or part_monitoring or part_logprobs is not None or sends_ids
+            ):
+                continue
+            chunks.append(
+                MonitoredChunk(
+                    make(delta_message, part_logprobs, part_ids, finish_reason=None),
+                    part_monitoring,
+                )
+            )
+        if finish is not None:
+            chunks.append(
+                MonitoredChunk(
+                    make(
+                        DeltaMessage(),
+                        None,
+                        None,
+                        finish_reason=finish_reason,
+                        stop_reason=output.stop_reason,
+                    ),
+                    {},
+                )
+            )
+        return chunks
 
     def get_chat_request_role(self, request: ChatCompletionRequest) -> str:
         return get_chat_response_role(request, self.response_role)
@@ -493,6 +704,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        monitors: tuple | None = None,
     ) -> AsyncGenerator[str, None]:
         try:
             async for chunk in self.chat_completion_stream_generator_raw(
@@ -505,10 +717,16 @@ class OpenAIServingChat(GenerateBaseServing):
                 request_metadata,
                 chat_template_kwargs=chat_template_kwargs,
                 mm_token_counts=mm_token_counts,
+                monitors=monitors,
             ):
+                monitoring = None
+                if isinstance(chunk, MonitoredChunk):
+                    chunk, monitoring = chunk.chunk, chunk.monitoring
                 if isinstance(chunk, ErrorResponse):
                     data = chunk.model_dump_json()
                 else:
+                    if monitoring is not None and chunk.choices:
+                        chunk.choices[0].delta.monitoring = monitoring
                     data = chunk.model_dump_json(
                         exclude_unset=True, exclude_none=not chunk.choices
                     )
@@ -530,8 +748,30 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         chat_template_kwargs: dict[str, Any] | None = None,
         mm_token_counts: dict[str, int] | None = None,
-    ) -> AsyncGenerator[ChatCompletionStreamResponse | ErrorResponse, None]:
-        """Yield chat chunks or errors without serializing them into SSE frames."""
+        monitors: tuple | None = None,
+    ) -> AsyncGenerator[
+        ChatCompletionStreamResponse | ErrorResponse | MonitoredChunk, None
+    ]:
+        """Yield chat chunks or errors without serializing them into SSE frames.
+        With ``monitors``, every chunk with a choice is a MonitoredChunk."""
+        is_remote_decode = is_remote_decode_request(request.kv_transfer_params)
+        monitor = (
+            None
+            if monitors is None
+            else PDStreamMonitor(
+                monitors,
+                self.mmp_probes,
+                kv_transfer_params=request.kv_transfer_params,
+                return_probe_scores=bool(request.return_probe_scores),
+                probe_names=self.probe_names,
+                prompt_reduced=can_reduce_prompt_max(
+                    monitors,
+                    return_probe_scores=bool(request.return_probe_scores),
+                ),
+            )
+        )
+        role_monitoring: dict[str, Any] | None = None
+        segment_monitoring: dict[str, Any] = {}
         created_time = int(time.time())
         chunk_object_type: Final = "chat.completion.chunk"
         first_iteration = True
@@ -593,6 +833,11 @@ class OpenAIServingChat(GenerateBaseServing):
                     num_prompt_tokens = len(res.prompt_token_ids)
                     if res.encoder_prompt_token_ids is not None:
                         num_prompt_tokens += len(res.encoder_prompt_token_ids)
+                if monitor is not None and res.outputs:
+                    # one engine output is one mmp segment (n = 1)
+                    role_monitoring, segment_monitoring = monitor.step(
+                        res, num_prompt_tokens
+                    )
 
                 # We need to do it here, because if there are exceptions in
                 # the result_generator, it needs to be sent as the FIRST
@@ -656,7 +901,11 @@ class OpenAIServingChat(GenerateBaseServing):
                                 ),
                             )
 
-                        yield chunk
+                        if monitor is not None:
+                            # the prompt's monitoring rides the role chunk when ready
+                            yield MonitoredChunk(chunk, role_monitoring or {})
+                        else:
+                            yield chunk
 
                     # Send response to echo the input portion of the
                     # last message
@@ -700,6 +949,31 @@ class OpenAIServingChat(GenerateBaseServing):
                         continue
 
                     self._raise_if_error(output.finish_reason, request_id)
+
+                    if monitor is not None:
+                        for chunk in self._monitored_output_chunks(
+                            request=request,
+                            res=res,
+                            output=output,
+                            processor=processor,
+                            monitoring=segment_monitoring,
+                            tokenizer=tokenizer,
+                            request_id=request_id,
+                            created_time=created_time,
+                            model_name=model_name,
+                            num_prompt_tokens=num_prompt_tokens,
+                            include_continuous_usage=include_continuous_usage,
+                        ):
+                            yield chunk
+                        previous_texts[i] += output.text
+                        if (
+                            parser is not None
+                            and self._include_reasoning_tokens_details
+                        ):
+                            generated_token_ids[i].extend(output.token_ids)
+                        if output.finish_reason is not None:
+                            finish_reason_sent[i] = True
+                        continue
 
                     if request.logprobs:
                         assert output.logprobs is not None, "Did not output logprobs"
@@ -835,7 +1109,12 @@ class OpenAIServingChat(GenerateBaseServing):
                         choices=[choice_data],
                         model=model_name,
                         kv_transfer_params=(
-                            res.kv_transfer_params if finish_reason_sent[i] else None
+                            sanitize_kv_transfer_params(
+                                res.kv_transfer_params,
+                                keep_probe_handoff=is_remote_decode,
+                            )
+                            if finish_reason_sent[i]
+                            else None
                         ),
                     )
                     # Stamp the fingerprint on terminal chunks only (those with
@@ -979,6 +1258,7 @@ class OpenAIServingChat(GenerateBaseServing):
         request_metadata: RequestResponseMetadata,
         parser: Parser | None = None,
         mm_token_counts: dict[str, int] | None = None,
+        monitors: tuple | None = None,
     ) -> ErrorResponse | ChatCompletionResponse:
         created_time = int(time.time())
         final_res: RequestOutput | None = None
@@ -1065,6 +1345,27 @@ class OpenAIServingChat(GenerateBaseServing):
             # citation-aware handlers use this to surface grounding
             # metadata cached on the reasoning parser.
             message = self._finalize_response_message(message, parser=parser)
+            if monitors is not None:
+                # mmp: the whole non-streaming response is one segment.
+                assert final_res.prompt_token_ids is not None
+                message.monitoring, final_res.kv_transfer_params = (
+                    pd_non_stream_monitoring(
+                        monitors,
+                        self.mmp_probes,
+                        request_kv_transfer_params=request.kv_transfer_params,
+                        response_kv_transfer_params=final_res.kv_transfer_params,
+                        return_probe_scores=bool(request.return_probe_scores),
+                        probe_scores=output.probe_scores,
+                        prompt_probe_scores=final_res.prompt_probe_scores,
+                        prompt_tokens=len(final_res.prompt_token_ids),
+                        aborted=output.finish_reason == "abort",
+                        probe_names=self.probe_names,
+                        prompt_reduced=can_reduce_prompt_max(
+                            monitors,
+                            return_probe_scores=bool(request.return_probe_scores),
+                        ),
+                    )
+                )
 
             routed_experts_b64 = (
                 numpy2base64(output.routed_experts)
@@ -1155,7 +1456,10 @@ class OpenAIServingChat(GenerateBaseServing):
                 final_res.prompt_token_ids if request.return_token_ids else None
             ),
             prompt_text=prompt_text,
-            kv_transfer_params=final_res.kv_transfer_params,
+            kv_transfer_params=sanitize_kv_transfer_params(
+                final_res.kv_transfer_params,
+                keep_probe_handoff=is_remote_decode_request(request.kv_transfer_params),
+            ),
             ec_transfer_params=final_res.ec_transfer_params,
             metrics=per_request_metrics,
         )

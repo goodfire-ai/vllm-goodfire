@@ -79,6 +79,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
         allow_short_prefill_indexer_scoring_skip: bool = False,
         fuse_qkv_rmsnorm: bool = False,
         shardq_eligible: bool = False,
+        sliding_window: int | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -139,6 +140,7 @@ class MultiHeadLatentAttentionWrapper(PluggableLayer):
             index_group_builder=mla_modules.index_group_builder,
             non_causal_multi_token_decode=non_causal_multi_token_decode,
             shardq_eligible=shardq_eligible,
+            sliding_window=sliding_window,
         )
         indexer_op = getattr(self.indexer, "indexer_op", None)
         if indexer_op is not None and hasattr(

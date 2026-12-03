@@ -96,6 +96,10 @@ class CompletionOutput:
     sampling_mask: SamplingMask | None = None
     spec_decode_metrics: RequestSpecDecodeMetrics | None = None
     weight_versions: list[WeightVersionSpan] | None = None
+    # Folded probe scores ([N, P] float32 ndarray), one per output token from
+    # the first: this output's new rows (DELTA) or all of them. Output token k's
+    # row comes with the output after it, and a finished output has none for its last.
+    probe_scores: np.ndarray | None = None
 
     def finished(self) -> bool:
         return self.finish_reason is not None
@@ -132,6 +136,17 @@ class PoolingOutput:
         return isinstance(other, self.__class__) and bool(
             (self.data == other.data).all()
         )
+
+
+def _extend_rows(
+    held: np.ndarray | None,
+    new: np.ndarray | None,
+) -> np.ndarray | None:
+    if new is None or new.shape[0] == 0:
+        return held
+    if held is None or held.shape[0] == 0:
+        return new.copy()
+    return np.ascontiguousarray(np.concatenate((held, new), axis=0))
 
 
 class RequestOutput:
@@ -184,6 +199,7 @@ class RequestOutput:
         prompt_token_id_logprobs: np.ndarray | None = None,
         kv_transfer_params: dict[str, Any] | None = None,
         ec_transfer_params: dict[str, Any] | None = None,
+        prompt_probe_scores: np.ndarray | None = None,
         # Forward compatibility, code that uses args added in new release can
         # still run with older versions of vLLM without breaking.
         **kwargs: Any,
@@ -207,12 +223,21 @@ class RequestOutput:
         self.num_cache_creation_tokens = num_cache_creation_tokens
         self.kv_transfer_params = kv_transfer_params
         self.ec_transfer_params = ec_transfer_params
+        # The prompt's folded probe scores, cached prefix included: this output's
+        # new rows (DELTA) or all of them.
+        self.prompt_probe_scores = prompt_probe_scores
 
     def add(self, next_output: "RequestOutput", aggregate: bool) -> None:
         """Merge subsequent RequestOutput into this one"""
         self.finished |= next_output.finished
         self.kv_transfer_params = next_output.kv_transfer_params
         self.ec_transfer_params = next_output.ec_transfer_params
+        if aggregate:
+            self.prompt_probe_scores = _extend_rows(
+                self.prompt_probe_scores, next_output.prompt_probe_scores
+            )
+        else:
+            self.prompt_probe_scores = next_output.prompt_probe_scores
 
         for next_completion in next_output.outputs:
             for i, completion in enumerate(self.outputs):
@@ -243,6 +268,9 @@ class RequestOutput:
                         # aggregation with earlier chunks that have no R3.
                         if next_completion.routed_experts is not None:
                             completion.routed_experts = next_completion.routed_experts
+                        completion.probe_scores = _extend_rows(
+                            completion.probe_scores, next_completion.probe_scores
+                        )
                         # Like finish_reason, spans come only with the terminal output.
                         completion.weight_versions = next_completion.weight_versions
                         completion.finish_reason = next_completion.finish_reason

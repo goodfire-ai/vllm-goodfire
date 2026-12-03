@@ -1,0 +1,15 @@
+FROM vllm/vllm-openai:nightly-f2f9edcac30d128bc090a3c032e4ba125716a641
+
+RUN apt-get update && apt-get install -y --no-install-recommends git \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY vllm/ /tmp/vllm-src/
+
+RUN VLLM_DIR="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(importlib.util.find_spec("vllm").origin).parent)')" \
+    && (cd /tmp/vllm-src && find . -name '*.py' -exec cp --parents -f {} "${VLLM_DIR}/" \;) \
+    && rm -rf /tmp/vllm-src \
+    && uv pip install --system --no-cache --no-deps \
+        "goodfire-inference @ git+https://github.com/goodfire-ai/goodfire-inference.git@7d9140a1ffc787af5e59f303437c4ea2d612d9bd" \
+    && uv pip install --system --no-cache "safetensors>=0.4" "huggingface-hub>=0.20" "fastsafetensors"
+
+ENTRYPOINT []

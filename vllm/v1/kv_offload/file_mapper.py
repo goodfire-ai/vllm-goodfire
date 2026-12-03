@@ -7,6 +7,7 @@ import json
 from vllm.distributed.kv_transfer.kv_connector.v1.offloading.canonical_mapping import (
     canonical_format_id,
 )
+from vllm.probes.offload import offloaded_probe_rows
 from vllm.v1.kv_offload.base import (
     OffloadingSpec,
     OffloadKey,
@@ -38,6 +39,7 @@ class FileMapper:
         parallel_agnostic: bool = False,
         replicated_layout: bool = False,
         canonical_format: str | None = None,
+        probe_rows: str | None = None,
     ):
         """Initialize the file mapper. Each worker constructs its own, but
         `config.json` is shared across workers since rank lives outside the hash.
@@ -71,6 +73,9 @@ class FileMapper:
         # identity participates in the storage namespace.
         if canonical_format is not None:
             self.fields["canonical_format"] = canonical_format
+        # Files that hold probe data reuse only under the same probe pack.
+        if probe_rows is not None:
+            self.fields["probe_rows"] = probe_rows
         self.base_path: str = self._compute_base_path(root_dir, self.fields)
 
     @classmethod
@@ -91,6 +96,7 @@ class FileMapper:
             for group in config.groups
         ]
         parallel = config.parallel
+        probe_rows = offloaded_probe_rows(config)
         canonical_format = None
         if config.canonical_layout:
             assert config.kv_cache_layout is not None
@@ -113,6 +119,7 @@ class FileMapper:
             ),
             replicated_layout=(parallel_agnostic and config.replicated_layout),
             canonical_format=canonical_format,
+            probe_rows=probe_rows.tag if probe_rows else None,
         )
 
     def get_file_name(self, key: OffloadKey) -> str:

@@ -748,6 +748,8 @@ class EngineArgs:
     )
     jit_monitor_mode: Literal["warn", "error"] = ObservabilityConfig.jit_monitor_mode
     jit_monitor_verbose: bool = ObservabilityConfig.jit_monitor_verbose
+    probe_manifest: str | None = ObservabilityConfig.probe_manifest
+    mmp_config: str | None = ObservabilityConfig.mmp_config
     enable_mm_processor_stats: bool = ObservabilityConfig.enable_mm_processor_stats
     scheduling_policy: SchedulerPolicy = SchedulerConfig.policy
     scheduler_cls: str | type[object] | None = SchedulerConfig.scheduler_cls
@@ -1716,6 +1718,10 @@ class EngineArgs:
             "--jit-monitor-verbose",
             **observability_kwargs["jit_monitor_verbose"],
         )
+        for flag in ("probe_manifest", "mmp_config"):
+            observability_group.add_argument(
+                "--" + flag.replace("_", "-"), **observability_kwargs[flag]
+            )
 
         # Scheduler arguments
         scheduler_kwargs = get_kwargs(SchedulerConfig)
@@ -2241,6 +2247,8 @@ class EngineArgs:
             enable_logging_iteration_details=self.enable_logging_iteration_details,
             jit_monitor_mode=self.jit_monitor_mode,
             jit_monitor_verbose=self.jit_monitor_verbose,
+            probe_manifest=self.probe_manifest,
+            mmp_config=self.mmp_config,
         )
 
     def create_logging_config(self) -> LoggingConfig:
@@ -2941,6 +2949,9 @@ class EngineArgs:
             watchdog_config=self.watchdog_config,
             shutdown_timeout=self.shutdown_timeout,
         )
+        from vllm.probes.checks import check_probe_config
+
+        check_probe_config(config)
 
         return config
 

@@ -37,6 +37,12 @@ from vllm.multimodal.encoder_budget import MultiModalBudget
 from vllm.multimodal.inputs import MultiModalKwargsItem
 from vllm.multimodal.utils import get_mm_features_in_window
 from vllm.outputs import RequestError
+from vllm.probes.pd import (
+    attach_exported_probe_handoff,
+    probe_pd_export_target,
+    should_recompute_pd_local_hit,
+    take_probe_pd_handoff,
+)
 from vllm.utils.math_utils import cdiv
 from vllm.v1.core.encoder_cache_manager import (
     EncoderCacheManager,
@@ -1147,6 +1153,23 @@ class Scheduler(SchedulerInterface):
                         request.shared_prefix_boundary,
                         hit_diverged,
                     ) = self._get_local_prefix_cache_hit(request, max_cache_hit_length)
+                    # Non-SSM PD safety: externally pulled KV blocks below the
+                    # end-of-prefill boundary have no probe checkpoints in Decode.
+                    if should_recompute_pd_local_hit(
+                        request,
+                        num_new_local_computed_tokens,
+                        has_probes=bool(
+                            self.vllm_config.observability_config.probe_manifest
+                        ),
+                        has_mamba_layers=self.has_mamba_layers,
+                        ckpt_stride=self.block_size,
+                    ):
+                        new_computed_blocks = (
+                            self.kv_cache_manager.empty_kv_cache_blocks
+                        )
+                        num_new_local_computed_tokens = 0
+                        request.shared_prefix_boundary = 0
+                        hit_diverged = False
 
                     # Get externally-cached tokens if using a KVConnector.
                     if self.connector is not None:
@@ -1684,12 +1707,15 @@ class Scheduler(SchedulerInterface):
         )
 
         # Construct the scheduler output.
+        has_probes = bool(self.vllm_config.observability_config.probe_manifest)
         new_reqs_data = [
             NewRequestData.from_request(
                 req,
                 req_to_new_blocks[req.request_id].get_block_ids(),
                 req.prefill_token_ids,
                 uses_mrope=self.model_uses_mrope,
+                probe_pd_export=probe_pd_export_target(req) if has_probes else None,
+                probe_pd_handoff=take_probe_pd_handoff(req) if has_probes else None,
             )
             for req in scheduled_new_reqs
         ]
@@ -2426,6 +2452,15 @@ class Scheduler(SchedulerInterface):
             if output_is_stale and request.drop_stale_output:
                 continue
 
+            if request.probe_rows is not None and model_runner_output.probe_rows:
+                segments = model_runner_output.probe_rows.get(req_id)
+                if segments:
+                    request.probe_rows.file(segments)
+            if model_runner_output.probe_pd_handoffs:
+                exported = model_runner_output.probe_pd_handoffs.get(req_id)
+                if exported is not None:
+                    request._exported_probe_handoff = exported
+
             req_index = req_indices[req_id]
             generated_token_ids = (
                 sampled_token_ids[req_index] if sampled_token_ids else []
@@ -2585,6 +2620,15 @@ class Scheduler(SchedulerInterface):
                 finished = self._handle_stopped_request(request)
                 if finished:
                     kv_transfer_params, ec_transfer_params = self._free_request(request)
+                    kv_transfer_params = attach_exported_probe_handoff(
+                        request,
+                        kv_transfer_params,
+                        finished_ok=request.status
+                        in (
+                            RequestStatus.FINISHED_LENGTH_CAPPED,
+                            RequestStatus.FINISHED_STOPPED,
+                        ),
+                    )
                     if (
                         prefill_stats is not None
                         and kv_transfer_params is not None
@@ -2617,6 +2661,12 @@ class Scheduler(SchedulerInterface):
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
+            probe_scores = prompt_probe_scores = None
+            if should_emit_output and request.probe_rows is not None:
+                probe_scores, prompt_probe_scores = request.probe_rows.take(
+                    num_output_tokens=request.num_output_tokens,
+                    finished=finish_reason is not None,
+                )
             if should_emit_output:
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
@@ -2643,6 +2693,8 @@ class Scheduler(SchedulerInterface):
                         routed_experts=routed_experts,
                         num_nans_in_logits=request.num_nans_in_logits,
                         watermarking=watermarking,
+                        probe_scores=probe_scores,
+                        prompt_probe_scores=prompt_probe_scores,
                     )
                 )
             else:
@@ -3129,6 +3181,8 @@ class Scheduler(SchedulerInterface):
             if self.connector is not None:
                 # Before enqueueing: may_load_async can use what this records.
                 self.connector.on_new_request(request)
+                if request.probe_rows is not None:
+                    request.probe_rows.prompt_len = request.num_prompt_tokens
             self._enqueue_waiting_request(request)
             self.requests[request.request_id] = request
             if self.spec_decode_metrics_level != "none":
@@ -3683,6 +3737,15 @@ class Scheduler(SchedulerInterface):
 
         load_failed = request.request_id in self.failed_recving_kv_req_ids
         if load_failed:
+            request.pd_probe_handoff = None
+            if should_recompute_pd_local_hit(
+                request,
+                request.num_computed_tokens,
+                has_probes=bool(self.vllm_config.observability_config.probe_manifest),
+                has_mamba_layers=self.has_mamba_layers,
+                ckpt_stride=self.block_size,
+            ):
+                request.num_computed_tokens = 0
             # Request had KV load failures; num_computed_tokens was already
             # updated in _update_requests_with_invalid_blocks
             if request.num_computed_tokens:

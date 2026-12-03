@@ -11,6 +11,7 @@ import torch
 import vllm.envs as envs
 from vllm.model_executor.layers.fused_moe.all2all_utils import get_ep_all2all_manager
 from vllm.platforms import current_platform
+from vllm.probes.runtime import ProbeHostStep, ProbeStep
 from vllm.v1.outputs import (
     AsyncModelRunnerOutput,
     KVConnectorOutput,
@@ -126,6 +127,8 @@ class AsyncOutput(AsyncModelRunnerOutput):
         pending_aux_output: "PendingAuxOutput | None",
         num_drafted_tokens_per_req: torch.Tensor | None = None,
         num_verified_tokens_per_req: torch.Tensor | None = None,
+        probe_step: "ProbeStep | None" = None,
+        probe_checkpoint_hash: str = "",
     ):
         # NOTE(woosuk): We must retain references to the GPU tensors,
         # as the copy operations are performed on a different CUDA stream than
@@ -187,6 +190,12 @@ class AsyncOutput(AsyncModelRunnerOutput):
                 )
             if self._has_fault_gpu is not None:
                 self._has_fault = self._has_fault_gpu.to("cpu", non_blocking=True)
+            # The step keeps its GPU tensors alive until the copy completes.
+            self._probe_step = probe_step
+            self._probe_host = (
+                None if probe_step is None else ProbeHostStep(probe_step)
+            )
+            self._probe_checkpoint_hash = probe_checkpoint_hash
             self.copy_event.record(copy_stream)
 
     def get_output(self) -> ModelRunnerOutput:
@@ -230,6 +239,13 @@ class AsyncOutput(AsyncModelRunnerOutput):
             self.model_runner_output.aux_output_connector_output = (
                 self.pending_aux_output.process_output()
             )
+
+        if self._probe_host is not None:
+            self.model_runner_output.probe_rows = self._probe_host.request_rows()
+            self.model_runner_output.probe_pd_handoffs = (
+                self._probe_host.pd_handoffs(self._probe_checkpoint_hash)
+            )
+            self._probe_step = self._probe_host = None
 
         if self._has_fault is not None and self._has_fault.item():
             mask = get_ep_all2all_manager().query_active_mask()

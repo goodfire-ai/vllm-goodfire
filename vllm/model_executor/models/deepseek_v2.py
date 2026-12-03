@@ -964,6 +964,7 @@ class DeepseekV2MLAAttention(nn.Module):
         input_size: int | None = None,
         reduce_results: bool = True,
         non_causal_multi_token_decode: bool = False,
+        sliding_window: int | None = None,
     ) -> None:
         super().__init__()
         self.hidden_size = hidden_size
@@ -1175,6 +1176,7 @@ class DeepseekV2MLAAttention(nn.Module):
             # Do not skip scoring for MTP layers: their top-k buffer may be
             # reused by later draft iterations through index sharing.
             allow_short_prefill_indexer_scoring_skip=not is_mtp_layer,
+            sliding_window=sliding_window,
         )
 
     def forward(

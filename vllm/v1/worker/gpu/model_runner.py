@@ -75,6 +75,10 @@ from vllm.multimodal.encoder_budget import (
     MultiModalBudget,
 )
 from vllm.platforms import current_platform
+from vllm.probes.loader import ProbePack
+from vllm.probes.offload import attach_probe_rows
+from vllm.probes.runtime import ProbeRuntime
+from vllm.probes.worker import make_probe_runtime, maybe_install_probes
 from vllm.sampling_params import SamplingParams
 from vllm.sequence import IntermediateTensors
 from vllm.tasks import SupportedTask
@@ -384,6 +388,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
         self.eplb = EPLBController(self.parallel_config, self.device)
         # The AuxOutput Connector owns R3 capture, copying, and storage.
         self.aux_output_connector: AuxOutputWorkerConnector | None = None
+        # Probe monitoring (--probe-manifest): the taps' probe pack, and its
+        # GPU fold once the KV cache layout is known.
+        self.probe_pack: ProbePack | None = None
+        self.probe_runtime: ProbeRuntime | None = None
+        self._probe_slot_mappings: torch.Tensor | None = None
 
         set_offloader(create_offloader(self.vllm_config.offload_config))
 
@@ -455,6 +464,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                             load_dummy_weights,
                         )
                     self.speculator.free_unused_weights(self.model)
+            self.probe_pack, probe_relay = maybe_install_probes(
+                self.vllm_config, self.model, self.device
+            )
+            if self.pp_handler is not None:
+                self.pp_handler.configure_probe_relay(probe_relay)
         time_after_load = time.perf_counter()
 
         self.model_memory_usage = m.consumed_memory
@@ -602,6 +616,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.intermediate_tensors,
                 self.max_num_tokens,
                 self.model_config.mrope_num_dims,
+            )
+            self.pp_handler.add_probe_buffer(
+                self.intermediate_tensors,
+                self.max_num_tokens,
+                self.probe_pack,
             )
 
         get_offloader().post_init()
@@ -889,6 +908,29 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.kv_connector = NO_OP_KV_CONNECTOR
         else:
             self.kv_caches_by_layer = kv_caches_dict
+            if self.probe_pack is not None:
+                self.probe_runtime = make_probe_runtime(
+                    self.probe_pack,
+                    kv_cache_config,
+                    self.max_num_reqs,
+                    self.device,
+                    draft_layer_names=(
+                        self.speculator.draft_attn_layer_names
+                        if self.speculator is not None
+                        else ()
+                    ),
+                    use_cuda_graph=(
+                        not self.model_config.enforce_eager
+                        and self.compilation_config.cudagraph_mode
+                        != CUDAGraphMode.NONE
+                    ),
+                )
+                # Before the connector registers the KV caches: it offloads
+                # the driver rank's probe output scores and fold checkpoints.
+                attach_probe_rows(
+                    self.probe_runtime.slot_scores.packed_rows,
+                    self.probe_runtime.ckpt_offload_tensor,
+                )
             self.kv_connector = get_kv_connector(self.vllm_config, kv_caches_dict)
 
             # AuxOutput connector requires resolved kv_cache_config.
@@ -1357,6 +1399,31 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             self.block_tables.append_block_ids(
                 req_index, new_req_data.block_ids, overwrite=True
             )
+            if self.probe_runtime is not None and not self.probe_runtime.suspended:
+                sp = new_req_data.sampling_params
+                mamba_gid = self.probe_runtime.mamba_group_id
+                p_ids = new_req_data.prompt_token_ids
+                self.probe_runtime.add_request(
+                    req_index=req_index,
+                    wants_rows=sp is not None and sp.return_probe_scores,
+                    wants_prompt_rows=sp is not None and sp.return_prompt_probe_scores,
+                    reduce_prompt_rows=(
+                        sp is not None and sp.reduce_prompt_probe_scores
+                    ),
+                    prompt_len=(
+                        len(p_ids)
+                        if p_ids is not None
+                        else len(new_req_data.prefill_token_ids)
+                    ),
+                    num_computed_tokens=new_req_data.num_computed_tokens,
+                    token_ids=new_req_data.prefill_token_ids,
+                    block_ids=new_req_data.block_ids[self.probe_runtime.kv_group_id],
+                    mamba_block_ids=(
+                        None if mamba_gid is None else new_req_data.block_ids[mamba_gid]
+                    ),
+                    pd_export_prefix_len=new_req_data.probe_pd_export,
+                    pd_handoff=new_req_data.probe_pd_handoff,
+                )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 
             if self.is_last_pp_rank and new_req_data.sampling_params is not None:
@@ -1386,6 +1453,15 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.block_tables.append_block_ids(
                     req_index, req_new_block_ids, overwrite=False
                 )
+                if (
+                    self.probe_runtime is not None
+                    and not self.probe_runtime.suspended
+                    and self.probe_runtime.mamba_group_id is not None
+                ):
+                    self.probe_runtime.append_mamba_blocks(
+                        req_index,
+                        req_new_block_ids[self.probe_runtime.mamba_group_id],
+                    )
 
         # Update CPU num_computed_prefill_tokens.
         np.minimum(
@@ -1408,6 +1484,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 self.kv_cache_config.num_blocks,
                 scheduler_output.kv_cache_block_copies,
             )
+            if self.probe_runtime is not None:
+                self.probe_runtime.copy_blocks(scheduler_output.kv_cache_block_copies)
 
     def gather_batch_req_state(
         self, scheduler_output: SchedulerOutput, dummy_run: bool
@@ -1964,6 +2042,8 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                 scheduler_output, batch_req_state, batch_desc, num_active_loras
             )
             block_tables, slot_mappings = self.prepare_attn(input_batch)
+            if self.probe_runtime is not None:
+                self._probe_slot_mappings = slot_mappings
             # Mamba prefix-cache pre-copy: migrate recurrent state across block
             # boundaries before the forward. Runs only on real batches, and
             # before model_state.prepare_attn gathers num_accepted_tokens so the
@@ -2269,6 +2349,11 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             output_intermediate_tensors = self.pp_handler.relay_aux_hidden_states(
                 model_inputs["intermediate_tensors"], output_intermediate_tensors
             )
+            output_intermediate_tensors = self.pp_handler.relay_probe_intermediates(
+                model_inputs["intermediate_tensors"],
+                output_intermediate_tensors,
+                input_batch.num_tokens,
+            )
             return self.pp_handler.send_positions(
                 output_intermediate_tensors, model_inputs["positions"]
             )[: input_batch.num_tokens]
@@ -2331,6 +2416,27 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             hidden_states, input_batch, grammar_output
         )
 
+        probe_step = None
+        if (
+            self.probe_runtime is not None
+            and self._probe_slot_mappings is not None
+            and self.probe_runtime.suspended
+        ):
+            self._probe_slot_mappings = None
+        if self.probe_runtime is not None and self._probe_slot_mappings is not None:
+            # After the verify decides num_rejected, before postprocess_sampled
+            # advances num_computed_tokens by the committed rows.
+            ckpt_gid = self.probe_runtime.ckpt_group_id
+            ckpt_block_table = self.block_tables.block_tables[ckpt_gid].gpu
+            probe_step = self.probe_runtime.process(
+                input_batch,
+                self._probe_slot_mappings,
+                self.req_states.num_computed_tokens.gpu,
+                num_rejected,
+                ckpt_block_table=ckpt_block_table,
+            )
+            self._probe_slot_mappings = None
+
         if self.pp_handler is not None:
             # Broadcast to non-last PP ranks (handles spec decode multi-token).
             self.pp_handler.broadcast(
@@ -2384,6 +2490,12 @@ class GPUModelRunner(LoRAModelRunnerMixin):
             pending_aux_output=pending_aux_output,
             num_drafted_tokens_per_req=num_drafted_tokens_per_req,
             num_verified_tokens_per_req=num_verified_tokens_per_req,
+            probe_step=probe_step,
+            probe_checkpoint_hash=(
+                self.probe_pack.identity.checkpoint_hash
+                if self.probe_pack is not None
+                else ""
+            ),
         )
 
         # Collect KV transfer results now; finalize saves after the drafter runs.

@@ -40,6 +40,16 @@ def batch_chat(request: Request) -> OpenAIServingChatBatch | None:
     return request.app.state.openai_serving_chat_batch
 
 
+@router.get("/monitors")
+async def mmp_capabilities(raw_request: Request) -> JSONResponse:
+    """MMP capability query: the deployed monitors."""
+    from vllm.probes.mmp import capabilities_payload
+
+    handler = chat(raw_request)
+    mmp_config = handler.mmp_config if handler is not None else None
+    return JSONResponse(capabilities_payload(mmp_config))
+
+
 @router.post(
     "/v1/chat/completions",
     dependencies=[Depends(validate_json_request)],

@@ -1551,6 +1551,12 @@ _SPECULATIVE_DECODING_EXAMPLE_MODELS = {
         is_available_online=False,
         use_original_num_layers=True,
     ),
+    "DFlash2MLADraftModel": _HfExamplesInfo(
+        "moonshotai/Kimi-K3.1-Pro",
+        speculative_model="RadixArk/Kimi-K3.1-Dflash2-Preview",
+        is_available_online=False,
+        use_original_num_layers=True,
+    ),
     "DFlashLagunaForCausalLM": _HfExamplesInfo(
         "poolside/Laguna-XS-2.1-NVFP4",
         speculative_model="poolside/Laguna-XS-2.1-DFlash-NVFP4",

@@ -45,6 +45,7 @@ from vllm.inputs import EngineInput
 from vllm.logger import init_logger
 from vllm.logprobs import Logprob, PromptLogprobs
 from vllm.outputs import RequestOutput
+from vllm.probes.pd import is_remote_decode_request, sanitize_kv_transfer_params
 from vllm.renderers.online_renderer import OnlineRenderer
 from vllm.sampling_params import BeamSearchParams, SamplingParams
 from vllm.tokenizers import TokenizerLike
@@ -552,7 +553,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
                             )
                         ],
                         kv_transfer_params=(
-                            res.kv_transfer_params
+                            sanitize_kv_transfer_params(
+                                res.kv_transfer_params,
+                                keep_probe_handoff=is_remote_decode_request(
+                                    request.kv_transfer_params
+                                ),
+                            )
                             if finish_reason is not None
                             else None
                         ),
@@ -794,7 +800,12 @@ class OpenAIServingCompletion(GenerateBaseServing):
                 per_request_metrics.speculative_decoding = spec_stats
 
         if final_res_batch:
-            kv_transfer_params = final_res_batch[0].kv_transfer_params
+            kv_transfer_params = sanitize_kv_transfer_params(
+                final_res_batch[0].kv_transfer_params,
+                keep_probe_handoff=is_remote_decode_request(
+                    request.kv_transfer_params
+                ),
+            )
             ec_transfer_params = final_res_batch[0].ec_transfer_params
 
         return CompletionResponse(

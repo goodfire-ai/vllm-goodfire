@@ -113,6 +113,7 @@ from vllm.models.kimi_k3.nvidia.ops import attn_res
 from vllm.multimodal import MULTIMODAL_REGISTRY
 from vllm.multimodal.inputs import NestedTensors
 from vllm.platforms import current_platform
+from vllm.probes.tap import mixer_input_tap
 from vllm.sequence import IntermediateTensors
 from vllm.transformers_utils.configs.kimi_k3 import KimiK3Config
 from vllm.transformers_utils.configs.kimi_linear import KimiLinearConfig
@@ -813,6 +814,11 @@ class KimiDecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(
             config.hidden_size, eps=config.rms_norm_eps
         )
+        # Probe tap on the attention input: the input norm's output (with AttnRes,
+        # the attn_res mixture that norm closes).
+        self.mixer_input_tap = mixer_input_tap(
+            prefix=f"{prefix}.self_attn", hidden_size=config.hidden_size
+        )
 
         attn_res_block_size = config.attn_res_block_size
         self.use_attn_res = attn_res_block_size is not None
@@ -935,6 +941,8 @@ class KimiDecoderLayer(nn.Module):
             hidden_states = hidden_states[: positions.shape[0]]
             M = hidden_states.shape[0]
 
+        # Complete on every TP rank here: a sequence-parallel shard is gathered.
+        self.mixer_input_tap.capture(hidden_states)
         # Attention.
         hidden_states = self._run_self_attn(positions, hidden_states)
 
@@ -968,6 +976,18 @@ _DSA_RENAME_PARAMS_MAPPING = [
 ]
 
 
+def aux_attn_res_stream_enabled(vllm_config: VllmConfig) -> bool:
+    """Whether aux hidden states carry the AttnRes stream: set by
+    VLLM_KIMI_K3_AUX_ATTN_RES_STREAM, or by a DFlash draft whose
+    dflash_config.aux_hidden_stream is "attn_res"."""
+    if envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM:
+        return True
+    spec = vllm_config.speculative_config
+    draft = getattr(spec, "draft_model_config", None) if spec else None
+    dflash_config = getattr(getattr(draft, "hf_config", None), "dflash_config", None)
+    return (dflash_config or {}).get("aux_hidden_stream") == "attn_res"
+
+
 class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
     packed_modules_mapping = {
         "gate_up_proj": ["gate_proj", "up_proj"],
@@ -986,6 +1006,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
         self.config = config
         self.attn_res_block_size: int | None = config.attn_res_block_size
         self.use_attn_res = self.attn_res_block_size is not None
+        self._aux_attn_res = aux_attn_res_stream_enabled(vllm_config)
         parallel_config = vllm_config.parallel_config
         use_mega_moe = vllm_config.kernel_config.moe_backend == "deep_gemm_mega_moe"
         self.use_sequence_parallel = (
@@ -1147,7 +1168,7 @@ class KimiLinearModel(nn.Module, EagleModelMixin, SupportsQuant):
 
     @property
     def _aux_attn_res_stream(self) -> bool:
-        return envs.VLLM_KIMI_K3_AUX_ATTN_RES_STREAM
+        return self._aux_attn_res
 
     def _capture_aux_hidden_stream(
         self,

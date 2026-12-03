@@ -7,7 +7,10 @@ from __future__ import annotations
 from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from vllm.probes.offload import ProbeRowLayout
 
 
 class OffloadAccessMode(Enum):
@@ -140,3 +143,6 @@ class OffloadingConfig:
     canonical_layout: bool = False
     # Resolved KVCacheLayout name of the worker KV cache.
     kv_cache_layout: str | None = None
+    # Probe rows offloaded with their KV group's blocks (--probe-manifest);
+    # their bytes are part of worker_kv_bytes_per_block.
+    probe_rows: ProbeRowLayout | None = None

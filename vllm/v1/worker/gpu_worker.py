@@ -146,6 +146,7 @@ from vllm.v1.worker.workspace import init_workspace_manager
 
 from ...model_executor.model_loader import TensorizerLoader
 from .gpu.cudagraph_utils import has_compiled_submodule
+from .gpu.pp_utils import PP_PROBE_INTERMEDIATES_KEY
 from .gpu.warmup import run_kv_cache_sizing_warmup, warmup_kernels
 from .utils import request_memory
 
@@ -1071,8 +1072,44 @@ class Worker(WorkerBase):
     @instrument(span_name="Warmup (GPU)")
     def compile_or_warm_up_model(self) -> CompilationTimes:
         # Warmup forwards record expert load like real ones.
-        with self.model_runner.eplb.suppress():
-            return self._compile_or_warm_up_model()
+        probes = getattr(self.model_runner, "probe_runtime", None)
+        if probes is not None:
+            probes.suspended = True
+        try:
+            if probes is not None:
+                t0 = time.perf_counter()
+                verify_strides = (
+                    tuple(
+                        sorted(
+                            q
+                            for q in self.vllm_config.get_decode_cudagraph_query_lens(
+                                self.model_runner.decode_query_len
+                            )
+                            if q > 1
+                        )
+                    )
+                    if self.vllm_config.speculative_config is not None
+                    else ()
+                )
+                ckpt_block_table = self.model_runner.block_tables.block_tables[
+                    probes.ckpt_group_id
+                ].gpu
+                probes.warm_up(
+                    max_rows=self.vllm_config.scheduler_config.max_num_batched_tokens,
+                    max_decode_batch=self.model_runner.max_num_reqs,
+                    verify=self.vllm_config.speculative_config is not None,
+                    verify_strides=verify_strides,
+                    ckpt_block_table=ckpt_block_table,
+                )
+                logger.info(
+                    "Probe fold kernels warmed up in %.1f s",
+                    time.perf_counter() - t0,
+                )
+            with self.model_runner.eplb.suppress():
+                return self._compile_or_warm_up_model()
+        finally:
+            if probes is not None:
+                probes.suspended = False
 
     def _compile_or_warm_up_model(self) -> CompilationTimes:
         if self.cache_config.enable_extensible_kv_cache:
@@ -1532,6 +1569,7 @@ class Worker(WorkerBase):
             tensor_dict, comm_handles, comm_postprocess = (
                 get_pp_group().irecv_tensor_dict(
                     all_gather_group=get_tp_group(),
+                    all_gather_tensors={PP_PROBE_INTERMEDIATES_KEY: False},
                 )
             )
             assert tensor_dict is not None
@@ -1572,6 +1610,7 @@ class Worker(WorkerBase):
             handles = get_pp_group().isend_tensor_dict(
                 output.tensors,
                 all_gather_group=get_tp_group(),
+                all_gather_tensors={PP_PROBE_INTERMEDIATES_KEY: False},
             )
             self._pp_send_work = handles[1:]
 
