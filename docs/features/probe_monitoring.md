@@ -49,6 +49,19 @@ Unsupported configurations fail at startup and name the incompatible flag:
 - Latency-specialized decode (`decode_backend=latency_specialized` or `--monokernel`).
 - Non-PD external KV caches and offloaders other than `OffloadingConnector`, custom offloading specs, `canonical_layout`, and secondary tiers other than `fs`.
 
+## Serving monitored traffic
+
+With `--probe-manifest`, the server logs this warning at startup: monitors are
+loaded, but this server applies no monitor rules and blocks nothing. Serve it
+behind a gateway that uses goodfire-monitor with monitor rules, and keep the engine
+port private.
+
+With probes loaded, control strings a caller types in a chat request (for example
+`<|im_end|>`) are encoded as text in messages, including the
+`continue_final_message` prefix. Hugging Face templates use transformers
+`apply_chat_template(sanitize_control_tokens=True)`; Kimi K3's tokenizer already
+encodes message text this way.
+
 ## Model tap sites
 
 Each probe reads an activation tap written as `<module>@<port>`, or `<module>`
@@ -122,6 +135,8 @@ Each streamed chunk with a choice carries `choices[0].delta.monitoring`
 responses carry one `choices[0].message.monitoring`. Positions index prompt
 tokens from `0`, followed by output tokens starting at `prompt_token_count`. A
 token is scored in the next forward pass, so its score arrives on a later chunk
-than its text, and the final output token has no score. Each chunk carries only
+than its text. No forward pass scores the final output token: when the request
+ends inside a span (cut at `max_tokens` or by a stop string), its score is that
+of the open span; otherwise it has none. Each chunk carries only
 new scores; a chunk with no new scores, and the finish chunk, carries
 `"monitoring": {}`.

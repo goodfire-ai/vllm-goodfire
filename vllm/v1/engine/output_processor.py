@@ -811,6 +811,7 @@ class OutputProcessor:
             req_state.probe_rows.add(
                 engine_core_output.probe_scores,
                 engine_core_output.prompt_probe_scores,
+                engine_core_output.probe_open_row,
             )
 
             if req_state.is_prefilling:
@@ -856,6 +857,9 @@ class OutputProcessor:
                     stop_reason = stop_string
                     self._trim_surplus_tokens(
                         req_state, engine_core_output, num_prev_tokens
+                    )
+                    req_state.probe_rows.stop(
+                        num_output_tokens=req_state.detokenizer.num_output_tokens()
                     )
 
                 if engine_core_output.new_sampling_mask is not None:

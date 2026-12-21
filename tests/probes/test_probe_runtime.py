@@ -13,7 +13,7 @@ if not torch.cuda.is_available():
     pytest.skip("needs CUDA", allow_module_level=True)
 
 from vllm.probes.loader import ProbePack, install_probe_inference  # noqa: E402
-from vllm.probes.rows import ProbeRowsState, RequestProbeRows  # noqa: E402
+from vllm.probes.rows import OPEN_ROW, ProbeRowsState, RequestProbeRows  # noqa: E402
 from vllm.probes.runtime import ProbeHostStep, ProbeRuntime  # noqa: E402
 from vllm.probes.tap import TapPoint, resolve_taps  # noqa: E402
 
@@ -208,10 +208,183 @@ def test_request_rows_filing_and_trim():
         rows.file([(9, col([9.0]))])
     front = ProbeRowsState()
     front.enable(True)
-    front.add(col([3.0, 4.0]), col([0.0, 1.0, 2.0]))
+    front.add(col([3.0, 4.0, 5.0]), col([0.0, 1.0, 2.0]))
+    # the engine sends at most a row per output token: a finished output keeps them
     np.testing.assert_array_equal(
-        front.take_output(delta=True, num_output_tokens=2, finished=True), col([3.0])
+        front.take_output(delta=True, num_output_tokens=2, finished=True),
+        col([3.0, 4.0]),
     )
+
+
+def test_a_finished_request_scores_its_open_span_on_its_last_token():
+    """The end of a request scores the span still open. No forward folds the last
+    token, so the open span's score becomes its row."""
+    col = lambda vs: np.asarray(vs, dtype=np.float32).reshape(-1, 1)  # noqa: E731
+
+    def held(open_at, value, *, outputs=3):
+        rows = RequestProbeRows(prompt_len=3, return_prompt_rows=False)
+        rows.file([(0, col([0.0, 1.0, 2.0, 3.0, 4.0])), (5, col([9.0]), OPEN_ROW)])
+        rows.file([(open_at, col([value]), OPEN_ROW)])
+        return rows.take(num_output_tokens=outputs, finished=True)[0]
+
+    np.testing.assert_array_equal(held(5, 7.0), col([3.0, 4.0, 7.0]))
+    # no span open, an open row of another position, or more tokens than rows: none
+    np.testing.assert_array_equal(held(5, np.nan), col([3.0, 4.0]))
+    np.testing.assert_array_equal(held(4, 7.0), col([3.0, 4.0]))
+    np.testing.assert_array_equal(held(5, 7.0, outputs=4), col([3.0, 4.0]))
+    # an unfinished request never sends it
+    rows = RequestProbeRows(prompt_len=3, return_prompt_rows=False)
+    rows.file([(0, col([0.0, 1.0, 2.0, 3.0, 4.0])), (5, col([7.0]), OPEN_ROW)])
+    np.testing.assert_array_equal(
+        rows.take(num_output_tokens=3, finished=False)[0], col([3.0, 4.0])
+    )
+
+
+def test_a_stop_string_scores_the_open_span_on_the_last_kept_token():
+    """The front end matches stop strings after the engine core sent the step. Each
+    unfinished output carries the open row of its last token, which becomes that
+    token's row. When a verify run accepted tokens past the stop, the open row read
+    after them, or per column the score of a span they closed, stands in."""
+    col = lambda vs: np.asarray(vs, dtype=np.float32).reshape(-1, 1)  # noqa: E731
+    nan = float("nan")
+    rows = RequestProbeRows(prompt_len=3, return_prompt_rows=False)
+    rows.file([(0, col([0.0, 1.0, 2.0, 3.0, 4.0])), (5, col([7.0]), OPEN_ROW)])
+    np.testing.assert_array_equal(rows.take_open(num_output_tokens=3), col([7.0]))
+    assert rows.take_open(num_output_tokens=4) is None  # read before another token
+    rows.file([(5, col([5.0])), (6, col([nan]), OPEN_ROW)])
+    assert rows.take_open(num_output_tokens=4) is None  # no span open
+
+    def stopped(outputs, kept, *, delta=True):
+        front = ProbeRowsState()
+        front.enable(False)
+        sent = []
+        for out, open_row, stop in outputs:
+            front.add(col(out), None, None if open_row is None else col([open_row]))
+            if stop:
+                front.stop(num_output_tokens=kept)
+            got = front.take_output(delta=delta, num_output_tokens=kept, finished=stop)
+            if got is not None:
+                sent.append(got)
+        return np.concatenate(sent) if delta else sent[-1]
+
+    exact = [([1.0, 2.0], 9.0, True)]
+    np.testing.assert_array_equal(stopped(exact, 3), col([1.0, 2.0, 9.0]))
+    np.testing.assert_array_equal(stopped(exact, 3, delta=False), col([1.0, 2.0, 9.0]))
+    trimmed = [([1.0], 5.0, False), ([2.0, 3.0, 4.0], 9.0, True)]
+    np.testing.assert_array_equal(stopped(trimmed, 3), col([1.0, 2.0, 9.0]))
+    closed = [([1.0, 2.0, nan, 33.0], nan, True)]
+    np.testing.assert_array_equal(stopped(closed, 3), col([1.0, 2.0, 33.0]))
+    none_open = [([1.0, 2.0], None, True)]
+    np.testing.assert_array_equal(stopped(none_open, 3), col([1.0, 2.0]))
+
+
+def _open_span_runtime():
+    """A runtime over one covariance span probe whose span never closes."""
+    g = torch.Generator().manual_seed(5)
+    d, opener, closer = 8, [20, 21], [22, 21]
+    probe = goodfire_inference.Probe.from_checkpoint(
+        {
+            "weight": torch.randn(2 * d, H, generator=g) * 0.2,
+            "bias": torch.randn(2 * d, generator=g) * 0.1,
+            "aggregation": {
+                "type": "covariance",
+                "readout": torch.randn(2, d, d, generator=g) * 0.2,
+                "bias": torch.randn(2, generator=g) * 0.1,
+                "positive": [1],
+                "span_patterns": {"opening": opener, "closing": closer},
+            },
+        },
+        DEV,
+    )
+    assert probe.scores_open_spans
+    width = probe.intermediate_width
+    tap = SimpleNamespace(logits=torch.zeros((64, width), device=DEV))
+    pack = ProbePack(
+        sites=(tap,),
+        identity=goodfire_inference.ProbeIdentity(checkpoint_hash="open", names=("c",)),
+        concatenated=torch.zeros((64, width), device=DEV),
+        probe_set=goodfire_inference.ProbeSet([probe]),
+    )
+    rt = ProbeRuntime(
+        pack=pack, max_num_reqs=4, num_slots=64 * 16, block_size=16, kv_group_id=0,
+        device=DEV,
+    )
+    hidden = torch.randn(24, H, generator=g).to(DEV)
+    ids = torch.tensor([5, 6] + opener + list(range(30, 50)), device=DEV)
+    num_computed = torch.zeros(4, dtype=torch.int64, device=DEV)
+
+    def step(r_idx, start, length, blocks=(1, 2), rejected=None):
+        rows = slice(start, start + length)
+        tap.logits[:length].copy_(
+            goodfire_inference.score_linear_probe(hidden[rows], probe.weight, probe.bias)
+        )
+        num_computed[r_idx] = start
+        drafts = 0 if rejected is None else length - 1
+        b = _batch(["A"], [r_idx], [length], [start], ids[rows], rejected is None and length > 1,
+                   drafts=drafts)
+        pos = np.arange(start, start + length)
+        slots = torch.tensor(np.asarray(blocks)[pos // 16] * 16 + pos % 16, device=DEV)[None, :]
+        num_rejected = None if rejected is None else torch.tensor([rejected], device=DEV)
+        host = ProbeHostStep(rt.process(b, slots, num_computed, num_rejected=num_rejected))
+        torch.cuda.synchronize()
+        return host.request_rows()["A"]
+
+    def reference(through):
+        cu = torch.tensor([0, through], dtype=torch.int32, device=DEV)
+        _, state, _ = goodfire_inference.probe_fwd_prefill(
+            probe, hidden[:through], ids[:through], cu
+        )
+        return goodfire_inference.probe_score_open_spans(probe, state).cpu().numpy()
+
+    return rt, ids, step, reference
+
+
+def test_runtime_reports_the_open_span_after_each_step():
+    """A span probe: each step's open row is probe_score_open_spans of the
+    state after the step, at the position after its rows; PD prefills report none."""
+    rt, ids, step, reference = _open_span_runtime()
+    rt.add_request(req_index=0, wants_rows=True, num_computed_tokens=0,
+                   token_ids=ids.tolist(), block_ids=[1, 2])
+    segments = step(0, 0, 12)
+    assert segments[-1][0] == 12 and segments[-1][2] == OPEN_ROW
+    np.testing.assert_allclose(segments[-1][1], reference(12), rtol=1e-4, atol=1e-4)
+    for start in range(12, 16):  # decode steps, through the CUDA graph
+        segments = step(0, start, 1)
+        assert segments[-1][0] == start + 1 and segments[-1][2] == OPEN_ROW
+        np.testing.assert_allclose(segments[-1][1], reference(start + 1), rtol=1e-4, atol=1e-4)
+        assert np.isnan(segments[0][1]).all()  # no span closes: no folded score
+    # a PD prefill hands its state to decode: no open row
+    rt.add_request(req_index=1, wants_rows=True, num_computed_tokens=0,
+                   token_ids=ids.tolist(), block_ids=[3, 4], pd_export_prefix_len=12)
+    assert all(len(seg) == 2 for seg in step(1, 0, 12, blocks=(3, 4)))
+
+
+@pytest.mark.parametrize("rejected", [0, 1, 2, 3])
+def test_a_verify_run_past_max_tokens_reads_the_open_span_at_the_budget(rejected):
+    """Speculative decoding accepts whole runs, so the last step can fold rows of
+    tokens past max_tokens. The open row is read where the budget ends (prompt +
+    max_tokens - 1 folded positions), so the request's last token gets the score of
+    the span before it, as without speculation."""
+    rt, ids, step, reference = _open_span_runtime()
+    prompt, max_tokens = 12, 3  # budget ends at 14 folded positions
+    rt.add_request(req_index=0, wants_rows=True, num_computed_tokens=0, prompt_len=prompt,
+                   token_ids=ids[:prompt].tolist(), block_ids=[1, 2], max_tokens=max_tokens)
+    step(0, 0, prompt)  # prefill samples output token 0
+    # verify output token 0 plus 3 drafts: commits 4 - rejected rows, positions 12..
+    segments = step(0, prompt, 4, rejected=rejected)
+    committed = 4 - rejected
+    at = min(prompt + committed, prompt + max_tokens - 1)
+    assert segments[-1][0] == at and segments[-1][2] == OPEN_ROW
+    np.testing.assert_allclose(segments[-1][1], reference(at), rtol=1e-4, atol=1e-4)
+
+    # the engine core files them and sends the open row as the last token's row
+    rows = RequestProbeRows(prompt_len=prompt, return_prompt_rows=False)
+    rows.file([(0, np.zeros((prompt, 1), np.float32))])
+    rows.file(segments)
+    outputs = min(1 + committed, max_tokens)
+    out, _ = rows.take(num_output_tokens=outputs, finished=True)
+    assert out.shape == (outputs, 1)
+    np.testing.assert_allclose(out[-1], reference(prompt + outputs - 1)[0], rtol=1e-4, atol=1e-4)
 
 
 def test_verify_folds_only_committed_rows():
@@ -473,12 +646,17 @@ def test_mixed_probe_set_checkpoint_and_prefix_reuse():
         torch.cuda.synchronize()
         return host
 
+    def folded(segments):
+        """The folded rows; a span probe adds an OPEN_ROW segment after them."""
+        assert all(len(seg) == 2 or seg[2] == OPEN_ROW for seg in segments)
+        return [seg[1] for seg in segments if len(seg) == 2]
+
     def _collect(req_id, r_idx, start_pos):
         host = _run_step(req_id, r_idx, start_pos, 76 - start_pos, is_prefill=True)
-        out = [r for _, r in host.request_rows()[req_id]]
+        out = folded(host.request_rows()[req_id])
         for pos in range(76, 80):
             hd = _run_step(req_id, r_idx, pos, 1, is_prefill=False)
-            out.extend(r for _, r in hd.request_rows()[req_id])
+            out.extend(folded(hd.request_rows()[req_id]))
         return torch.from_numpy(np.concatenate(out)).to(DEV)
 
     # 1. Cold prefill [0..76) + 4 decode tokens [76..80)
@@ -506,7 +684,8 @@ def test_mixed_probe_set_checkpoint_and_prefix_reuse():
     )
     h_out = _run_step("out", 2, 64, 12, is_prefill=True)
     segs_out = h_out.request_rows()["out"]
-    assert len(segs_out) == 1 and segs_out[0][0] == 64
+    assert len(segs_out) == 2 and segs_out[0][0] == 64
+    assert segs_out[1][0] == 76 and segs_out[1][2] == OPEN_ROW
     got_tail = segs_out[0][1]
     torch.testing.assert_close(
         torch.from_numpy(got_tail).to(DEV),

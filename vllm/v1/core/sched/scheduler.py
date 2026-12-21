@@ -2661,12 +2661,16 @@ class Scheduler(SchedulerInterface):
             # Get prompt logprobs for this request.
             prompt_logprobs_tensors = prompt_logprobs_dict.get(req_id)
             prompt_token_id_logprobs = prompt_token_id_logprobs_dict.get(req_id)
-            probe_scores = prompt_probe_scores = None
+            probe_scores = prompt_probe_scores = probe_open_row = None
             if should_emit_output and request.probe_rows is not None:
                 probe_scores, prompt_probe_scores = request.probe_rows.take(
                     num_output_tokens=request.num_output_tokens,
                     finished=finish_reason is not None,
                 )
+                if finish_reason is None:
+                    probe_open_row = request.probe_rows.take_open(
+                        num_output_tokens=request.num_output_tokens
+                    )
             if should_emit_output:
                 # Add EngineCoreOutput for this Request.
                 outputs[request.client_index].append(
@@ -2695,6 +2699,7 @@ class Scheduler(SchedulerInterface):
                         watermarking=watermarking,
                         probe_scores=probe_scores,
                         prompt_probe_scores=prompt_probe_scores,
+                        probe_open_row=probe_open_row,
                     )
                 )
             else:

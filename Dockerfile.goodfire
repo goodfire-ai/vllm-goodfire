@@ -9,7 +9,7 @@ RUN VLLM_DIR="$(python3 -c 'import importlib.util, pathlib; print(pathlib.Path(i
     && (cd /tmp/vllm-src && find . -name '*.py' -exec cp --parents -f {} "${VLLM_DIR}/" \;) \
     && rm -rf /tmp/vllm-src \
     && uv pip install --system --no-cache --no-deps \
-        "goodfire-inference @ git+https://github.com/goodfire-ai/goodfire-inference.git@7d9140a1ffc787af5e59f303437c4ea2d612d9bd" \
+        "goodfire-inference @ git+https://github.com/goodfire-ai/goodfire-inference.git@1fc8c5d10da2f44257830461eeee34b709b45802" \
     && uv pip install --system --no-cache "safetensors>=0.4" "huggingface-hub>=0.20" "fastsafetensors"
 
 ENTRYPOINT []

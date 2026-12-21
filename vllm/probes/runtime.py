@@ -20,6 +20,7 @@ from vllm.probes.checkpoint_pool import (
     ProbeCheckpointPool,
 )
 from vllm.probes.pd import pack_probe_state, unpack_probe_state
+from vllm.probes.rows import OPEN_ROW
 
 if TYPE_CHECKING:
     from vllm.probes.loader import ProbePack
@@ -32,6 +33,9 @@ DISCARD_SLOT = 0
 _ROW_ALIGN_BYTES = 8
 
 _PROBE_GRAPH_BUCKETS: tuple[int, ...] = (1, 2, 4, 8, 16, 32, 64, 128, 256)
+
+# the fold cap of a request with no length budget
+_NO_FOLD_CAP = 1 << 62
 
 
 @dataclass
@@ -210,6 +214,14 @@ class ProbeStep:
     pd_exports: dict[str, tuple[int, int, int, torch.Tensor | None]] = field(
         default_factory=dict
     )
+    # [num_reqs, P] score of the span each request has open after this step, for
+    # the end of the request; None when no span probe is loaded
+    open_rows: torch.Tensor | None = None
+    # which requests may report open_rows (not PD prefills, whose decode goes on)
+    open_wanted: list[bool] = field(default_factory=list)
+    # per request: the folded length where its length budget ends; open_rows are
+    # read there when a verify run is accepted past it
+    open_caps: list[int] = field(default_factory=list)
 
 
 class ProbeRuntime:
@@ -290,6 +302,11 @@ class ProbeRuntime:
         self._pd_export_target = np.full(self.max_num_reqs, -1, dtype=np.int64)
         self._pd_prompt_len = np.zeros(self.max_num_reqs, dtype=np.int64)
         self._pd_export_last_token = np.full(self.max_num_reqs, -1, dtype=np.int64)
+        # PD prefills hand their open span to the decode side instead of scoring it
+        self._pd_prefill = np.zeros(self.max_num_reqs, dtype=bool)
+        # prompt + max_tokens - 1: the folded length at which a request's budget ends
+        self._fold_caps = np.full(self.max_num_reqs, _NO_FOLD_CAP, dtype=np.int64)
+        self._open_spans = bool(getattr(self._probe_set, "scores_open_spans", False))
         # Warmup's synthetic requests claim computed KV no forward wrote;
         # skip while suspended.
         self.suspended = False
@@ -421,6 +438,7 @@ class ProbeRuntime:
         mamba_block_ids: Sequence[int] | None = None,
         pd_export_prefix_len: int | None = None,
         pd_handoff: Mapping[str, Any] | None = None,
+        max_tokens: int | None = None,
     ) -> None:
         """New or resumed request: restores PD handoff state when provided, else
         loads 1 checkpoint row on prefix hit (no replay)."""
@@ -434,6 +452,10 @@ class ProbeRuntime:
             self._mamba_blocks[req_index] = []
             self._mamba_block_col[req_index] = {}
             self.append_mamba_blocks(req_index, mamba_block_ids)
+        self._pd_prefill[req_index] = pd_export_prefix_len is not None
+        self._fold_caps[req_index] = (
+            _NO_FOLD_CAP if max_tokens is None else p_len + int(max_tokens) - 1
+        )
         if pd_export_prefix_len is not None:
             target = int(pd_export_prefix_len)
             self._pd_export_target[req_index] = target
@@ -678,6 +700,23 @@ class ProbeRuntime:
         )
         assert ckpt_blk_div is not None
 
+        open_rows = None
+        # A verify run past the length budget folds tokens the request drops, so read
+        # its open span at the budget (rare).
+        open_from: torch.Tensor | None = None
+        if self._open_spans and commit_lens is not None and num_reqs > 0:
+            caps_np = self._fold_caps[idx_np]
+            ends_np = (
+                batch_computed_np[:num_reqs] + np.diff(qsl_np)
+                if batch_computed_np is not None
+                else None
+            )
+            if ends_np is None or bool((ends_np > caps_np).any()):
+                open_from = torch.where(
+                    (prefix == 0)[:, None],
+                    self._initial_state,
+                    self._state.index_select(0, idx),
+                )
         if decode_only:
             aggregated = self._dispatch_decode(
                 scores=scores,
@@ -688,6 +727,9 @@ class ProbeRuntime:
                 ckpt_block_table=ckpt_block_table,
                 ckpt_blk_div=ckpt_blk_div,
             )
+            if self._open_spans:
+                width = self._probe_set.output_width
+                aggregated, open_rows = aggregated[:, :width].contiguous(), aggregated[:, width:]
         else:
             # Verify-only (no prefill) and ckpt_stride >= max query len: zero host sync!
             qlens_v = np.diff(qsl_np) if num_reqs > 0 else np.empty(0, dtype=np.int64)
@@ -1082,6 +1124,30 @@ class ProbeRuntime:
                         else torch.cat(kept_parts, dim=0)
                     )
 
+        open_wanted = [w and not bool(self._pd_prefill[i]) for w, i in zip(wanted, idx_np)]
+        open_caps = [int(c) for c in self._fold_caps[idx_np]]
+        if not any(open_wanted):
+            open_rows = None
+        elif open_from is not None:
+            assert commit_lens is not None
+            caps = _h2d_int64(open_caps, self.device)
+            open_lens = torch.minimum(
+                (caps - prefix).clamp(min=0), commit_lens.to(torch.int64)
+            )
+            import goodfire_inference
+
+            _, capped, _ = goodfire_inference.probe_fold_continual_prefill(
+                self._probe_set,
+                scores.contiguous(),
+                input_ids,
+                cu_seqlens.contiguous(),
+                open_from.contiguous(),
+                fold_lengths=open_lens,
+            )
+            open_rows = self._open_rows(capped)
+        elif self._open_spans and open_rows is None:
+            open_rows = self._open_rows(self._state.index_select(0, idx))
+
         return ProbeStep(
             req_ids=req_ids,
             start_positions=prefix,
@@ -1096,6 +1162,9 @@ class ProbeRuntime:
             unreduced_slices=unreduced_slices,
             unreduced_rows=unreduced_rows,
             pd_exports=pd_exports,
+            open_rows=open_rows,
+            open_wanted=open_wanted,
+            open_caps=open_caps,
         )
 
     @staticmethod
@@ -1284,7 +1353,15 @@ class ProbeRuntime:
             prefix_lens=post,
             last_token_ids=input_ids,
         )
+        if self._open_spans:
+            # one row per request: the open-span scores ride the graph as extra columns
+            return torch.cat((aggregated, self._open_rows(new_state)), dim=1)
         return aggregated
+
+    def _open_rows(self, states: torch.Tensor) -> torch.Tensor:
+        import goodfire_inference
+
+        return goodfire_inference.probe_score_open_spans(self._probe_set, states)
 
     def _build_verify_graph(
         self,
@@ -1569,6 +1646,9 @@ class ProbeHostStep:
         else:
             self._reduced_rows = None
             self.aggregated = _d2h_pinned(step.aggregated)
+        self.open_rows = None if step.open_rows is None else _d2h_pinned(step.open_rows)
+        self.open_wanted = step.open_wanted
+        self.open_caps = step.open_caps
         self.pd_export_meta: list[tuple[str, int, int, int, int]] = []
         export_tensors: list[torch.Tensor] = []
         for req_id, (prefix_len, last_tok, prompt_len, state) in step.pd_exports.items():
@@ -1620,6 +1700,11 @@ class ProbeHostStep:
             if self._reduced_rows is None
             else np.ascontiguousarray(self._reduced_rows.numpy(), dtype=np.float32)
         )
+        open_rows = (
+            None
+            if self.open_rows is None
+            else np.ascontiguousarray(self.open_rows.numpy(), dtype=np.float32)
+        )
         for b, req_id in enumerate(self.req_ids):
             if not self.wanted[b]:
                 continue
@@ -1648,5 +1733,12 @@ class ProbeHostStep:
                 if commits is not None:
                     hi = lo + int(commits[b])
                 segments.append((int(starts[b]), aggregated[lo:hi].copy()))
+            if open_rows is not None and self.open_wanted[b]:
+                folded = int(self.query_start_loc[b + 1]) - int(self.query_start_loc[b])
+                if commits is not None:
+                    folded = int(commits[b])
+                # read at the length budget when the step folded past it
+                at = min(int(starts[b]) + folded, max(self.open_caps[b], int(starts[b])))
+                segments.append((at, open_rows[b : b + 1].copy(), OPEN_ROW))
             out[req_id] = segments
         return out
