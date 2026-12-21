@@ -1056,6 +1056,7 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
         self.use_unified_vision_chunk = getattr(
             config.model_config.hf_config, "use_unified_vision_chunk", False
         )
+        self._probes_loaded = bool(config.observability_config.probe_manifest)
 
         self._apply_chat_template_async = make_async(
             safe_apply_chat_template, executor=self._executor
@@ -1152,9 +1153,13 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        if self._probes_loaded and chat_template_kwargs.get("tokenize") is not False:
+            # control strings callers type stay text, so monitors read what ran
+            chat_template_kwargs["sanitize_control_tokens"] = True
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
+            visibility_check_kwargs.pop("sanitize_control_tokens", None)
             rendered = safe_apply_chat_template(
                 model_config,
                 tokenizer,
@@ -1266,9 +1271,13 @@ class HfRenderer(BaseRenderer[HfTokenizer]):
                 mm_data = None
 
         chat_template_kwargs = params.get_apply_chat_template_kwargs()
+        if self._probes_loaded and chat_template_kwargs.get("tokenize") is not False:
+            # control strings callers type stay text, so monitors read what ran
+            chat_template_kwargs["sanitize_control_tokens"] = True
         if prompt_embeds_tensors:
             visibility_check_kwargs = chat_template_kwargs.copy()
             visibility_check_kwargs["tokenize"] = False
+            visibility_check_kwargs.pop("sanitize_control_tokens", None)
             rendered = await self._render_with_timeout(
                 self._apply_chat_template_async(
                     model_config,

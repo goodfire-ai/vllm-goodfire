@@ -5,10 +5,20 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from vllm.logger import init_logger
 from vllm.probes.offload import unsupported_offload_reason
 
 if TYPE_CHECKING:
     from vllm.config import VllmConfig
+
+logger = init_logger(__name__)
+
+# Logged once at startup when probes are loaded.
+UNGUARDED_ENGINE_WARNING = (
+    "Probe monitors are loaded, but this server applies no monitor rules and "
+    "blocks nothing. Serve it behind a gateway that uses goodfire-monitor with "
+    "monitor rules, and keep this engine port private."
+)
 
 
 def check_probe_config(config: VllmConfig) -> None:
@@ -32,6 +42,7 @@ def check_probe_config(config: VllmConfig) -> None:
             + "; ".join(unsupported)
             + ". Launch without them."
         )
+    logger.warning(UNGUARDED_ENGINE_WARNING)
 
 
 def unsupported_probe_runtimes(config: VllmConfig) -> list[str]:

@@ -1423,6 +1423,7 @@ class GPUModelRunner(LoRAModelRunnerMixin):
                     ),
                     pd_export_prefix_len=new_req_data.probe_pd_export,
                     pd_handoff=new_req_data.probe_pd_handoff,
+                    max_tokens=None if sp is None else sp.max_tokens,
                 )
             self.lora_state.add_request(req_id, req_index, new_req_data.lora_request)
 

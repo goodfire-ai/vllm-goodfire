@@ -327,6 +327,9 @@ class EngineCoreOutput(
     # request's previous output (--probe-manifest).
     probe_scores: np.ndarray | None = None
     prompt_probe_scores: np.ndarray | None = None
+    # [1, P] score of the span open before the last new token, for a stop string the
+    # front end matches there (unfinished outputs only).
+    probe_open_row: np.ndarray | None = None
 
     @property
     def finished(self) -> bool:
